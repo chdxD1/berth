@@ -62,37 +62,9 @@ Applied to Kubernetes:
 Blocks are dynamic: a node claims another block when its ports fill up, and drains and releases blocks
 it no longer needs.
 
-```mermaid
-flowchart LR
-    subgraph API["Kubernetes API · port registry"]
-        PB["PortBlock objects<br/>1024–1535 → node A<br/>1536–2047 → node B"]
-    end
-
-    subgraph A["Node A"]
-        PA["Pod"]
-        NA["SNAT to EIP<br/>ports 1024–1535"]
-    end
-
-    subgraph B["Node B"]
-        PBd["Pod"]
-        NB["SNAT to EIP<br/>ports 1536–2047"]
-    end
-
-    GW["Gateway node<br/>stateless: dst port → owner"]
-    EXT(("External<br/>service"))
-
-    PA --> NA
-    PBd --> NB
-    NA == "src EIP:1100, direct" ==> EXT
-    NB == "src EIP:1600, direct" ==> EXT
-    EXT -- "reply to EIP:1100" --> GW
-    GW -- "IPv6 encap to node A's SID" --> NA
-    NA -. "reverse NAT" .-> PA
-
-    A -. "claim block" .-> API
-    B -. "claim block" .-> API
-    API -. "watch all blocks" .-> GW
-```
+<p align="center">
+  <img src="assets/architecture.svg" width="860" alt="Berth data path: each node NATs locally from its own port block and sends directly; replies reach a stateless gateway, which forwards them to the owning node">
+</p>
 
 ### Why this helps
 
