@@ -47,10 +47,17 @@ nft_counter() { # node name -> packets (0 if absent)
 svc_counters() { # node egress fam
   echo "$(nft_counter "$1" "rx_v$3_$2") $(nft_counter "$1" "local_v$3_$2") $(nft_counter "$1" "unsteered_v$3_$2")"
 }
-# snapshot of all nodes: "node:rx:local:unsteered:sid_rx ..."
+# snapshot of all nodes: "node:rx:local:unsteered:sid_rx ..."; one atomic
+# counter dump per node (a packet between separate reads would make the
+# counters of one node disagree)
 svc_snap() { # egress fam
-  local n out="" c
-  for n in "$CP" "$W1" "$W2"; do c=$(svc_counters "$n" "$1" "$2"); out+="$n:${c// /:}:$(sid_rx "$n") "; done
+  local n out=""
+  for n in "$CP" "$W1" "$W2"; do
+    out+="$n:$(nx "$n" nft list counters table inet berth 2>/dev/null | awk -v e="$1" -v f="$2" '
+      /^\tcounter / {name=$2}
+      /packets/ {v[name]=$2}
+      END {printf "%d:%d:%d:%d", v["rx_v" f "_" e], v["local_v" f "_" e], v["unsteered_v" f "_" e], v["sid_rx"]}') "
+  done
   echo "$out"
 }
 # svc_delta <before> <after> <field 1=rx 2=local 3=unsteered 4=sid> -> "node:delta ..." (nonzero only)
@@ -130,13 +137,16 @@ svc_steering() { kc get egressnat "$1" -o jsonpath='{.status.steeringNodes[*]}';
 
 # the steering rules are in front of the local rule, nothing is attracted by berth
 svc_dataplane_ok() { # node egress -> prints problems
-  local n=$1 e=$2 out="" r4 r6
-  r4=$(nx "$n" ip -4 rule show | awk '$1=="0:"' | tr '\n' '|')
-  r6=$(nx "$n" ip -6 rule show | awk '$1=="0:"' | tr '\n' '|')
-  case $r4 in *fwmark*"lookup local"*) ;; *) out+="v4 rules at 0: [$r4]; ";; esac
-  case $r6 in *fwmark*"lookup local"*) ;; *) out+="v6 rules at 0: [$r6]; ";; esac
-  case $r4 in *"lookup local"*fwmark*) out+="v4 local rule before a steering rule; ";; esac
-  case $r6 in *"lookup local"*fwmark*) out+="v6 local rule before a steering rule; ";; esac
+  local n=$1 e=$2 out="" f rules lf ll
+  # every steering rule (fwmark, protocol 83) is evaluated before the first
+  # "lookup local" rule, wherever that is (priority 0, or moved, e.g. by Cilium)
+  for f in 4 6; do
+    rules=$(nx "$n" ip -$f rule show)
+    lf=$(echo "$rules" | grep -n 'fwmark.*proto 83' | tail -1 | cut -d: -f1)
+    ll=$(echo "$rules" | grep -n 'lookup local' | head -1 | cut -d: -f1)
+    if [ -z "$lf" ]; then out+="v$f: no steering rule; "
+    elif [ -z "$ll" ] || [ "$lf" -gt "$ll" ]; then out+="v$f: local rule before a steering rule [$(echo "$rules" | grep -e fwmark -e 'lookup local' | tr '\n' '|')]; "; fi
+  done
   local ip
   for ip in $(kc get egressnat "$e" -o jsonpath='{.spec.egressIPs[*]}'); do
     nx "$n" ip route show table all proto 83 | grep -q "^$ip dev berth-eip" && out+="route $ip -> berth-eip; "
@@ -452,9 +462,12 @@ phase_svc_l2() {
   local eps want; eps=$(kc -n "$SYS_NS" get endpointslices -l "kubernetes.io/service-name=berth-$e" -o json | jq -r '.items[].endpoints[]|"\(.nodeName)=\(.conditions.ready)"' | sort -u | xargs)
   want=$(printf '%s\n' "$W1=true" "$W2=true" | sort -u | xargs)
   check $g "EndpointSlices: the eligible nodes, ready" "$eps" test "$eps" = "$want"
+  # the agents apply after they saw the assignment in the status
+  local t0c; t0c=$(now)
+  wait_until 30 '[ -z "$(svc_dataplane_ok "$W1" "$e")$(svc_dataplane_ok "$W2" "$e")" ]'
   for n in "$W1" "$W2"; do
     local p; p=$(svc_dataplane_ok "$n" "$e")
-    check $g "$n: steering rules before the local rule, no attraction by berth" "${p:-ok}" test -z "$p"
+    check $g "$n: steering rules before the local rule, no attraction by berth" "${p:-ok} (converged within $(( $(now) - t0c ))s of the status)" test -z "$p"
   done
   local cpj; cpj=$(nx "$CP" nft list chain inet berth steer 2>/dev/null | grep -c "$SEIP4")
   check $g "$CP (not eligible) does not steer $SEIP4" "rules for it in the steer chain: $cpj" test "$cpj" = 0
@@ -644,10 +657,11 @@ phase_svc_bgp() {
   check $g "assigned, 3 steering nodes" "assigned=${asg:-no}, steering [$(svc_steering "$e")]" test "${asg:-no}:$(svc_steering "$e" | wc -w)" = "yes:3"
   check $g "router: ECMP route for $BEIP4 via 3 nodes" "$(nx "$ROUTER" ip -4 route show "$BEIP4" | tr '\n' ' ')" test "$(router_nexthops "$BEIP4" | wc -w)" = 3
   check $g "router: ECMP route for $BEIP6 via 3 nodes" "$(nx "$ROUTER" ip -6 route show "$BEIP6" | tr '\n' ' ')" test "$(router_nexthops "$BEIP6" | wc -w)" = 3
+  local t0c; t0c=$(now)
   wait_until 30 '[ -z "$(svc_dataplane_ok "$CP" "$e")$(svc_dataplane_ok "$W1" "$e")$(svc_dataplane_ok "$W2" "$e")" ]'
   for n in "$CP" "$W1" "$W2"; do
     local p; p=$(svc_dataplane_ok "$n" "$e")
-    check $g "$n: steering rules before the local rule, no attraction by berth" "${p:-ok}" test -z "$p"
+    check $g "$n: steering rules before the local rule, no attraction by berth" "${p:-ok} (converged within $(( $(now) - t0c ))s of the status)" test -z "$p"
   done
   svc_matrix $g "$e" "$WORLD2" "$WORLD2_4" "$WORLD2_6"
   svc_ecmp_flows $g "$e"
@@ -882,9 +896,11 @@ phase_svc_kubevip() {
   check $g "ARP: assigned; the egress IP is a local address on the kube-vip leader" \
     "$(kc get egressnat $e -o jsonpath='{.status.conditions[?(@.type=="LoadBalancerAssigned")].reason}'); $KEIP4 local on [$l4], world -> $a4; $KEIP6 local on [$l6], world -> $a6" \
     bash -c "[ '$(svc_assigned "$e" && echo yes)' = yes ] && [ -n '$l4' ] && [[ ' $W1 $W2 ' == *' $l4 '* ]] && [ '$a4' = '$l4' ]"
+  local t0c; t0c=$(now)
+  wait_until 30 '[ -z "$(svc_dataplane_ok "$W1" "$e")$(svc_dataplane_ok "$W2" "$e")" ]'
   for n in "$W1" "$W2"; do
     local p; p=$(svc_dataplane_ok "$n" "$e")
-    check $g "ARP: $n steering rules before the local rule" "${p:-ok}" test -z "$p"
+    check $g "ARP: $n steering rules before the local rule" "${p:-ok} (converged within $(( $(now) - t0c ))s of the status)" test -z "$p"
   done
   svc_matrix $g "$e" "$WORLD" "$WORLD4" "$WORLD6"
   svc_icmperr $g "$e" "$WORLD4" "$WORLD6"

@@ -68,7 +68,10 @@ func TestValidateAnnounce(t *testing.T) {
 		"mode":         func(s *EgressNATSpec) { s.Announce.Mode = "BGP" },
 		"etp":          func(s *EgressNATSpec) { s.Announce.Service.ExternalTrafficPolicy = "Nope" },
 		"single stack": func(s *EgressNATSpec) { s.Announce.Service.IPFamilyPolicy = "SingleStack" },
-		"require dual": func(s *EgressNATSpec) { s.EgressIPs = s.EgressIPs[:1]; s.Announce.Service.IPFamilyPolicy = "RequireDualStack" },
+		"require dual": func(s *EgressNATSpec) {
+			s.EgressIPs = s.EgressIPs[:1]
+			s.Announce.Service.IPFamilyPolicy = "RequireDualStack"
+		},
 	} {
 		s := base()
 		mut(&s)

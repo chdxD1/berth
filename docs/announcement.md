@@ -65,7 +65,13 @@ reference to the `EgressNAT`:
 - EndpointSlices maintained by the controller (`endpointslice.kubernetes.io/managed-by:
   berth-controller.egress.berth.dev`), one per family, with **one endpoint per node of
   `gatewayNodeSelector`**: address = the node's InternalIP, `nodeName` = the node, `ready`/`serving` while
-  the node is Ready and its berth agent pod is Ready.
+  the node is Ready, its berth agent pod is Ready **and the agent reports that it has synced the egress**:
+  the agent lists the Service-mode egresses it is eligible for in the annotation `egress.berth.dev/steering`
+  on its own pod, written after the dataplane apply of the sync that saw them (steering is installed for
+  every egress IP that is assigned at that point). A node is thus not announced before its agent knows the
+  egress. The report is deliberately not tied to the assignment: kube-vip (`svc_election`) assigns the
+  address only once a node with a ready endpoint is elected, so waiting for the assignment would deadlock.
+  When the address gets assigned the agents add the steering within their next sync (about a second).
 
 The controller reads the Service's `status.loadBalancer.ingress` and reports it in
 `status.loadBalancer`, the condition `LoadBalancerAssigned` (with an event on every change) and
@@ -107,8 +113,8 @@ for every implementation.
 |---|---|---|---|
 | MetalLB 0.16 | layer 2 | one node, elected per address among the nodes with a ready local endpoint (memberlist for liveness); v4 and v6 may be announced by different nodes | yes (e2e `svc-l2`) |
 | MetalLB 0.16 (FRR-K8s) | BGP | every node with a ready local endpoint advertises a /32, /128 with itself as next hop -> ECMP on the router | yes (e2e `svc-bgp`) |
-| kube-vip 1.3 | ARP (`svc_election`) | the per-Service leader, elected only among nodes with a serving local endpoint (EndpointSlices by default since 1.x) | see the matrix |
-| kube-vip 1.3 | BGP | see the matrix | see the matrix |
+| kube-vip 1.3 | ARP (`svc_election`) | the per-Service leader, elected only among nodes with a serving local endpoint (kube-vip reads EndpointSlices by default and compares `nodeName`); it binds the VIP to `vip_interface` on the leader | yes (e2e `svc-kubevip`) |
+| kube-vip 1.3 | BGP (`svc_election=false`) | every node with a serving local endpoint advertises the route; the address is not bound (`bgpAttachIPToInterface` off) | yes (e2e `svc-kubevip`: a node leaving the selector lost its route) |
 | Cilium LB IPAM + L2 announcements / BGP | | not tried | no |
 
 Notes:
@@ -266,9 +272,12 @@ Filled in from the e2e runs, see [compatibility.md](compatibility.md#announce-mo
 
 - A load-balancer implementation is required, and it has to announce exactly the requested addresses
   (berth refuses to steer anything else).
-- Readiness of an endpoint is node Ready + agent pod Ready; the agent reports Ready before its first sync,
-  so a node can be announced a few seconds before its steering rules exist after an agent restart on a new
-  node (its dataplane survives restarts, so this only matters on first start).
+- An endpoint becomes ready only after the node's agent reported the egress (pod annotation).
+  If the agent cannot write the annotation (API unreachable), the node is not announced: fail safe, but it
+  also means a newly eligible node is announced only once its agent reached the API server. Withdrawal
+  works the other way round: the controller marks the endpoint not ready as soon as the node leaves
+  `gatewayNodeSelector`, and the agent keeps steering for `--steer-grace` while the implementation
+  withdraws.
 - IPv6 neighbour discovery in layer 2 mode is answered by the implementation; berth only lets ND to the
   egress IP pass where the address is local.
 - Inbound fragments and port-less protocols cannot be steered (as in Builtin mode); in Service mode they

@@ -700,3 +700,46 @@ func TestServiceModeSteering(t *testing.T) {
 		t.Fatalf("after the grace period: %+v", fs)
 	}
 }
+
+// The agent reports the Service-mode egresses it steers on its own pod, on
+// change only, and removes the annotation when it steers none.
+func TestServiceModeReportsSteeringOnPod(t *testing.T) {
+	eg := egress("web", "172.18.0.200")
+	eg.Spec.Announce = &egressv1.Announce{Mode: egressv1.AnnounceService}
+	eg.Status.LoadBalancer = &egressv1.LoadBalancerStatus{IngressIPs: []string{"172.18.0.200"}}
+	self := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "berth-agent-x", Namespace: "berth-system"}}
+	e := newEnv(t, node("n1", "fc00::1", nil), eg, self)
+	e.r.Cfg.PodName = "berth-agent-x"
+	e.r.Cfg.SteerGrace = 0
+	e.sync()
+	get := func() (string, bool) {
+		var p corev1.Pod
+		if err := e.c.Get(context.Background(), client.ObjectKeyFromObject(self), &p); err != nil {
+			t.Fatal(err)
+		}
+		v, ok := p.Annotations[egressv1.AnnotationSteering]
+		return v, ok
+	}
+	if v, _ := get(); v != "web" {
+		t.Fatalf("annotation %q", v)
+	}
+	// not assigned (yet): still reported (kube-vip assigns only after a node
+	// with a ready endpoint announced), but not steered
+	var cur egressv1.EgressNAT
+	_ = e.c.Get(context.Background(), client.ObjectKey{Name: "web"}, &cur)
+	cur.Status.LoadBalancer.IngressIPs = nil
+	_ = e.c.Status().Update(context.Background(), &cur)
+	e.clk = e.clk.Add(time.Second)
+	e.sync()
+	if v, _ := get(); v != "web" || len(e.state().Egresses) != 0 {
+		t.Fatalf("unassigned: annotation %q, state %+v", v, e.state())
+	}
+	// no longer eligible -> annotation removed
+	_ = e.c.Get(context.Background(), client.ObjectKey{Name: "web"}, &cur)
+	cur.Spec.GatewayNodeSelector = map[string]string{"gw": "true"}
+	_ = e.c.Update(context.Background(), &cur)
+	e.sync()
+	if v, ok := get(); ok {
+		t.Fatalf("annotation must be removed, is %q", v)
+	}
+}

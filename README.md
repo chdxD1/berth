@@ -141,8 +141,8 @@ external command. To inspect what it programmed, use the node's tools, e.g.
 
 | Component | Runs as | Does |
 |---|---|---|
-| **Agent** | DaemonSet, host network | Claims and releases port blocks, programs NAT and steering rules, takes part in gateway election. |
-| **Controller** | Deployment | Validates `EgressNAT` objects, garbage-collects orphaned or invalid blocks, maintains status. |
+| **Agent** | DaemonSet, host network | Claims and releases port blocks, programs NAT and steering rules, takes part in gateway election (Builtin mode). |
+| **Controller** | Deployment | Validates `EgressNAT` objects, garbage-collects orphaned or invalid blocks, maintains status and, in Service mode, the `LoadBalancer` Service and its EndpointSlices. |
 | **CNI plugin** (optional) | Chained after the main CNI | Makes pod start wait until the agent has installed that pod's rules. |
 
 - **Gateway election** (announce mode `Builtin`, the default). Nodes matching `gatewayNodeSelector`
@@ -172,6 +172,10 @@ matrix, dynamic allocation, destinations, leak protection, gateway failover, res
 | Cilium with kube-proxy | passes |
 | Cilium, kube-proxy replacement, `bpf.hostLegacyRouting=true` | passes |
 | Cilium, kube-proxy replacement, eBPF host routing (its default) | **does not work** |
+
+Announce mode `Service` was tested with MetalLB 0.16 (layer 2, and BGP with ECMP over three nodes to an
+FRR router) on kindnet, Calico and Cilium with kube-proxy, and with kube-vip 1.3 (ARP and BGP) on kindnet;
+see [docs/announcement.md](docs/announcement.md#supported-matrix-tested).
 
 Exact versions, counts and required settings are in [docs/compatibility.md](docs/compatibility.md).
 

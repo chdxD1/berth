@@ -191,7 +191,7 @@ type svcResult struct {
 }
 
 // ensureService creates or updates the Service and EndpointSlices of e.
-func (r *Reconciler) ensureService(ctx context.Context, e *egressv1.EgressNAT, nodes []corev1.Node, agentReady map[string]bool) (svcResult, error) {
+func (r *Reconciler) ensureService(ctx context.Context, e *egressv1.EgressNAT, nodes []corev1.Node, agentReady map[string]agentState) (svcResult, error) {
 	want := desiredService(e, r.Namespace)
 	res := svcResult{service: r.Namespace + "/" + want.Name}
 	var cur corev1.Service
@@ -265,9 +265,16 @@ func (r *Reconciler) ensureService(ctx context.Context, e *egressv1.EgressNAT, n
 	return res, err
 }
 
+// agentState is what the controller knows about the agent pod of a node.
+type agentState struct {
+	ready    bool
+	steering map[string]bool // AnnotationSteering
+}
+
 // eligibleNodes returns the nodes of gatewayNodeSelector, sorted by name, and
-// whether each one is ready (node Ready, not being deleted, agent pod ready).
-func eligibleNodes(e *egressv1.EgressNAT, nodes []corev1.Node, agentReady map[string]bool) ([]*corev1.Node, map[string]bool) {
+// whether each one is ready: node Ready and not being deleted, its agent pod
+// Ready and reporting that it steers e (its rules are installed).
+func eligibleNodes(e *egressv1.EgressNAT, nodes []corev1.Node, agents map[string]agentState) ([]*corev1.Node, map[string]bool) {
 	sel := labels.SelectorFromSet(e.Spec.GatewayNodeSelector)
 	var out []*corev1.Node
 	ready := map[string]bool{}
@@ -283,7 +290,8 @@ func eligibleNodes(e *egressv1.EgressNAT, nodes []corev1.Node, agentReady map[st
 				nodeReady = true
 			}
 		}
-		ready[n.Name] = nodeReady && n.DeletionTimestamp == nil && agentReady[n.Name]
+		a := agents[n.Name]
+		ready[n.Name] = nodeReady && n.DeletionTimestamp == nil && a.ready && a.steering[e.Name]
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, ready
@@ -304,7 +312,7 @@ func nodeAddr(n *corev1.Node, fam egressv1.Family) (netip.Addr, bool) {
 
 // ensureSlices maintains one EndpointSlice per family of the Service. It
 // returns the nodes with a ready endpoint.
-func (r *Reconciler) ensureSlices(ctx context.Context, e *egressv1.EgressNAT, svc *corev1.Service, nodes []corev1.Node, agentReady map[string]bool) ([]string, error) {
+func (r *Reconciler) ensureSlices(ctx context.Context, e *egressv1.EgressNAT, svc *corev1.Service, nodes []corev1.Node, agentReady map[string]agentState) ([]string, error) {
 	eligible, ready := eligibleNodes(e, nodes, agentReady)
 	port := svc.Spec.Ports[0].Port
 	proto := corev1.ProtocolTCP
@@ -410,22 +418,28 @@ func (r *Reconciler) deleteStaleServices(ctx context.Context, keep map[string]bo
 	return joinErrs(errs)
 }
 
-// agentReadiness maps node name -> the berth agent pod on it is ready.
-func (r *Reconciler) agentReadiness(ctx context.Context) (map[string]bool, error) {
+// agentReadiness maps node name -> readiness and reported steering of the
+// berth agent pod on it.
+func (r *Reconciler) agentReadiness(ctx context.Context) (map[string]agentState, error) {
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods, client.InNamespace(r.Namespace), client.MatchingLabelsSelector{Selector: r.agentSelector()}); err != nil {
 		return nil, err
 	}
-	out := map[string]bool{}
+	out := map[string]agentState{}
 	for _, p := range pods.Items {
 		if p.Spec.NodeName == "" || p.DeletionTimestamp != nil {
 			continue
 		}
-		for _, c := range p.Status.Conditions {
-			if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
-				out[p.Spec.NodeName] = true
+		a := agentState{ready: podIsReady(&p), steering: map[string]bool{}}
+		for _, n := range strings.Split(p.Annotations[egressv1.AnnotationSteering], ",") {
+			if n != "" {
+				a.steering[n] = true
 			}
 		}
+		if old, ok := out[p.Spec.NodeName]; ok && old.ready && !a.ready {
+			continue // a terminating/replaced pod of the same node: keep the ready one
+		}
+		out[p.Spec.NodeName] = a
 	}
 	return out, nil
 }

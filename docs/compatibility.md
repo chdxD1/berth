@@ -808,6 +808,76 @@ packets from that pod (fail closed throughout). Held packets themselves
 live in the agent process's nfqueue socket: those in flight when the old
 process exits are dropped by the kernel (no bypass), at any version.
 
+## Announce mode Service
+
+Groups `svc-l2`, `svc-switch`, `svc-bgp`, `svc-drop`, `svc-kubevip` (`hack/e2e/announce.sh`); what the
+mode does and how to set it up: [announcement.md](announcement.md). Versions: MetalLB v0.16.1 in FRR-K8s
+mode (frr-k8s v0.0.25, FRR 10.4.3), kube-vip v1.3.1, an FRR 10.4.3 container as the upstream router
+(`bgp listen range` over the kind subnets, `maximum-paths 8`, `fib_multipath_hash_policy=1` for v4 and v6),
+`world2` on its own docker network behind the router. Every group creates its own `EgressNAT` in mode
+`Service` and client pods on all three nodes.
+
+What the groups check (IPv4 and IPv6 throughout):
+
+- **svc-l2** (MetalLB L2, candidates: both workers): Service shape (LoadBalancer, eTP Local, no node
+  ports, dual stack, no selector), EndpointSlices = the eligible nodes, `LoadBalancerAssigned`,
+  `steeringNodes`; on the steering nodes the fwmark rules in front of the local rule and no proxy entry,
+  dummy route or berth-eip for the egress IPs; the control-plane node (not eligible) does not steer;
+  tcp/udp/sctp/icmp from pods on all three nodes, each check naming the node that received the reply
+  (counters) and whether it was kept locally or steered (owner's `sid_rx`); ICMP errors; 500 kB bulk
+  (world learns PMTU 1460); failover with long-lived sessions (0.5 s echo) from the other two nodes:
+  *graceful* (the announcer leaves `gatewayNodeSelector`) and *hard* (the announcer frozen with
+  `docker pause` and its link cut on the host side of its veth: a paused container's kernel keeps
+  forwarding); MetalLB speaker + controller rollout restart; metrics.
+- **svc-switch**: the base egress (Builtin, gateway elected, 6 PortBlocks) switched to Service and back
+  while 6 long-lived sessions run.
+- **svc-bgp** (MetalLB BGP, all three nodes; the control-plane node's
+  `exclude-from-external-load-balancers` label is removed for the group): ECMP routes on the router via 3
+  nodes (v6 next hops are link-local and mapped through the router's neighbour table); the matrix; 24
+  sequential TCP flows per family from the pod on `berth-worker`, each flow attributed to the one node
+  whose `rx` counter grew, confirmed by the owner's `local` counter or `sid_rx`; ICMP errors and bulk
+  through ECMP; withdrawal of the node that receives most of 12 long-lived sessions (*label*: out of
+  `gatewayNodeSelector`; *frr*: its frr-k8s pod removed, i.e. its BGP session down), with a capture on
+  every node's uplink showing on which node each session's replies arrive before and after.
+- **svc-drop**: from world2 (BGP) and world (L2): UDP to port 999, TCP to port 80 and ICMP echo requests
+  to the egress IPs. They must be counted as received and dropped (`unsteered`) on the receiving node, and a
+  capture on the router's cluster side (BGP) / on world for frames from other MACs (L2) must see nothing
+  to the egress IPs coming back.
+- **svc-kubevip**: ARP mode with `svc_election` (candidates: both workers): the egress IP is a local
+  address on the leader, the matrix, ICMP errors, bulk, failover of the leader (out of the selector) with
+  sessions; BGP mode (all nodes): routes on the router, the matrix, a node out of the selector loses its
+  route and gets it back.
+
+### Results
+
+| run | CNI / kube-proxy | svc-l2 | svc-switch | svc-bgp | svc-drop | svc-kubevip | rest of the run |
+|---|---|---|---|---|---|---|---|
+| kindnet full (fresh cluster, all groups) | kindnet, iptables | 80/0 | 22/0 | 103/0 | 6/0 | 71/0 | builtin groups 411/0/3, final 2/0: **693/0/3**, 2961 s |
+@@MORE_RUNS@@
+
+Measured in the kindnet full run:
+
+- **ECMP**: replies of the 24 v4 flows arrived on control-plane 9, berth-worker 2 (the owner: kept
+  locally), berth-worker2 13; v6: 13 / 6 / 5. Packet counters during the v4 flows: `rx` control-plane 45,
+  berth-worker 10, berth-worker2 65; `local` berth-worker 10; `sid_rx` on berth-worker 110 (= 22 steered
+  flows x 5 packets). All 48 flows answered; every flow on exactly one node.
+- **Withdrawal under ECMP**: *label*: the router dropped the node 7.75 s after the label was removed (the
+  node kept steering meanwhile, `--steer-grace`); *frr*: 1.19 s. In both cases all 6 sessions whose
+  replies had arrived on the withdrawn node arrived on other nodes afterwards; all 12 sessions survived
+  with the same world-side port, longest echo gap 0.72 s over the whole group.
+- **L2 failover**: graceful: world's neighbour entry moved after 0.28 s, longest session gap 0.5 s
+  (the old announcer keeps steering during the grace period). Hard (frozen node, link cut): moved after
+  8.56 s (MetalLB memberlist); sessions survived, longest gap 13.99 s (v4: TCP retransmission backoff on
+  top of the 8.6 s), 7.11 s (v6).
+- **MetalLB restart** (speaker + controller, 39.7 s): announcer unchanged, 6 sessions, longest gap 0.5 s.
+- **Mode switch**: Builtin -> Service and back, longest session gap 0.77 s, PortBlocks unchanged (names
+  and UIDs) both ways; the lease was released, the old gateway's proxy entries and berth-eip removed.
+- **kube-vip ARP**: the egress IP was local on the leader and steering worked (replies received there,
+  steered to the other nodes); leader failover 2.5 s, longest gap 0.6 s. BGP: kube-vip followed the
+  endpoints (a node out of the selector lost its route) and did not bind the address.
+- **Unallocated ports**: dropped and counted on whichever node received them (several with ECMP),
+  nothing came back out (0 packets captured).
+
 ## Known limitations
 
 - **Cilium with eBPF host routing** (the KPR default) is unsupported, see

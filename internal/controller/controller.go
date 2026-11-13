@@ -116,7 +116,8 @@ func Setup(mgr ctrl.Manager, ns string) error {
 	podReady := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 		o, ok1 := e.ObjectOld.(*corev1.Pod)
 		n, ok2 := e.ObjectNew.(*corev1.Pod)
-		return !ok1 || !ok2 || podIsReady(o) != podIsReady(n) || o.Spec.NodeName != n.Spec.NodeName || (o.DeletionTimestamp == nil) != (n.DeletionTimestamp == nil)
+		return !ok1 || !ok2 || podIsReady(o) != podIsReady(n) || o.Spec.NodeName != n.Spec.NodeName || (o.DeletionTimestamp == nil) != (n.DeletionTimestamp == nil) ||
+			o.Annotations[egressv1.AnnotationSteering] != n.Annotations[egressv1.AnnotationSteering]
 	}}
 	// nodes: labels (gatewayNodeSelector), addresses, readiness, deletion;
 	// not the heartbeats
@@ -292,7 +293,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	var errs []error
 	svcs := map[string]*svcResult{}
 	if r.Namespace != "" {
-		var agentReady map[string]bool
+		var agentReady map[string]agentState
 		keep := map[string]bool{}
 		for i := range egresses.Items {
 			e := &egresses.Items[i]

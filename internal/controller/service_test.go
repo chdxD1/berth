@@ -32,12 +32,13 @@ func readyNode(name, ip4, ip6 string, lbl map[string]string, ready bool) *corev1
 		}}
 }
 
-func agentPod(node string, ready bool) *corev1.Pod {
+func agentPod(node string, ready bool, steering ...string) *corev1.Pod {
 	st := corev1.ConditionTrue
 	if !ready {
 		st = corev1.ConditionFalse
 	}
-	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "berth-agent-" + node, Namespace: ns, Labels: map[string]string{"app.kubernetes.io/name": "berth-agent"}},
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "berth-agent-" + node, Namespace: ns, Labels: map[string]string{"app.kubernetes.io/name": "berth-agent"},
+		Annotations: map[string]string{egressv1.AnnotationSteering: strings.Join(steering, ",")}},
 		Spec:   corev1.PodSpec{NodeName: node},
 		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: st}}}}
 }
@@ -84,7 +85,9 @@ func TestServiceModeServiceAndEndpoints(t *testing.T) {
 	r, c, rec := svcSetup(t, svcEgress(),
 		readyNode("n1", "10.0.0.1", "fc00::1", gw, true), readyNode("n2", "10.0.0.2", "fc00::2", gw, true),
 		readyNode("n3", "10.0.0.3", "fc00::3", nil, true), readyNode("n4", "10.0.0.4", "fc00::4", gw, false),
-		agentPod("n1", true), agentPod("n2", false), agentPod("n3", true), agentPod("n4", true))
+		readyNode("n5", "10.0.0.5", "fc00::5", gw, true),
+		agentPod("n1", true, "other", "web"), agentPod("n2", false, "web"), agentPod("n3", true, "web"), agentPod("n4", true, "web"),
+		agentPod("n5", true, "other")) // n5: agent ready but not steering web yet
 	reconcileOK(t, r)
 	ctx := context.Background()
 	var svc corev1.Service
@@ -104,7 +107,7 @@ func TestServiceModeServiceAndEndpoints(t *testing.T) {
 	if len(svc.OwnerReferences) != 1 || svc.OwnerReferences[0].UID != "uid-web" || svc.Labels[LabelManagedBy] != managedByValue {
 		t.Fatalf("ownership: %+v %v", svc.OwnerReferences, svc.Labels)
 	}
-	for fam, want := range map[string]string{"ipv4": "10.0.0.1/n1/true 10.0.0.2/n2/false 10.0.0.4/n4/false", "ipv6": "fc00::1/n1/true fc00::2/n2/false fc00::4/n4/false"} {
+	for fam, want := range map[string]string{"ipv4": "10.0.0.1/n1/true 10.0.0.2/n2/false 10.0.0.4/n4/false 10.0.0.5/n5/false", "ipv6": "fc00::1/n1/true fc00::2/n2/false fc00::4/n4/false fc00::5/n5/false"} {
 		var es discoveryv1.EndpointSlice
 		if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: "berth-web-" + fam}, &es); err != nil {
 			t.Fatal(err)
@@ -158,7 +161,7 @@ func TestServiceModeServiceAndEndpoints(t *testing.T) {
 func TestServiceModeUpdatesAndSwitchBack(t *testing.T) {
 	ctx := context.Background()
 	e := svcEgress()
-	r, c, _ := svcSetup(t, e, readyNode("n1", "10.0.0.1", "fc00::1", map[string]string{"gw": "true"}, true), agentPod("n1", true))
+	r, c, _ := svcSetup(t, e, readyNode("n1", "10.0.0.1", "fc00::1", map[string]string{"gw": "true"}, true), agentPod("n1", true, "web"))
 	reconcileOK(t, r)
 	var svc corev1.Service
 	_ = c.Get(ctx, client.ObjectKey{Namespace: ns, Name: "berth-web"}, &svc)

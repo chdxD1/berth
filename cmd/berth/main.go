@@ -75,7 +75,8 @@ func runAgent(args []string) error {
 	var holdQueue uint
 	var holdMax int
 	fs.StringVar(&cfg.NodeName, "node-name", os.Getenv("NODE_NAME"), "name of this node (env NODE_NAME)")
-	fs.StringVar(&cfg.Namespace, "namespace", envOr("POD_NAMESPACE", "berth-system"), "namespace for gateway leases (env POD_NAMESPACE)")
+	fs.StringVar(&cfg.Namespace, "namespace", envOr("POD_NAMESPACE", "berth-system"), "namespace for gateway leases and of the agent pod (env POD_NAMESPACE)")
+	fs.StringVar(&cfg.PodName, "pod-name", os.Getenv("POD_NAME"), "the agent's own pod, annotated with the announce mode Service egresses it steers (env POD_NAME; empty: not reported)")
 	fs.StringVar(&sidPrefix, "sid-prefix", cfg.SIDPrefix.String(), "SRv6 SID prefix; SID = prefix bits + low 64 bits of the node IPv6 InternalIP")
 	fs.StringVar(&dpKind, "dataplane", "fake", "dataplane implementation: fake|linux")
 	fs.StringVar(&markMask, "fwmark-mask", fmt.Sprintf("%#x", dataplane.DefaultMarkMask),

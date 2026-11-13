@@ -51,6 +51,11 @@ rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, list, watch, create, update]
+  # announce mode Service: the agent annotates its own pod with the egresses
+  # it steers (egress.berth.dev/steering)
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

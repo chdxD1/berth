@@ -4,10 +4,13 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,8 +33,11 @@ import (
 
 // Config holds the agent settings.
 type Config struct {
-	NodeName        string
-	Namespace       string // namespace for gateway leases
+	NodeName  string
+	Namespace string // namespace for gateway leases (and of the agent pod)
+	// PodName is the agent's own pod, annotated with the Service-mode
+	// egresses it steers (egressv1.AnnotationSteering); "" disables it.
+	PodName         string
 	SIDPrefix       netip.Prefix
 	SyncPeriod      time.Duration
 	ResyncPeriod    time.Duration // force dataplane Apply at least this often
@@ -106,6 +112,8 @@ type Reconciler struct {
 	// lastSteer: announce mode Service, last sync at which the node had to
 	// steer the egress/family (SteerGrace)
 	lastSteer map[famKey]time.Time
+	// reported: the value of AnnotationSteering last written (nil: unknown)
+	reported *string
 }
 
 // registryGrace: a registered pod that the informer does not know yet is
@@ -279,6 +287,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 	}
 	r.Elector.Sync(ctx, wanted)
+	var svcEligible []string
+	for i := range egresses.Items {
+		e := &egresses.Items[i]
+		if eligible[e.Name] && e.Spec.EffectiveAnnounceMode() == egressv1.AnnounceService {
+			svcEligible = append(svcEligible, e.Name)
+		}
+	}
 
 	st := dataplane.State{NodeName: node.Name, LocalSID: sid}
 	var errs []error
@@ -342,7 +357,40 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	} else {
 		r.markSynced(seq, st)
 	}
+	// reported only after the dataplane of this sync was applied
+	if err := r.reportSteering(ctx, svcEligible); err != nil {
+		errs = append(errs, err)
+	}
 	return res, errors.Join(errs...)
+}
+
+// reportSteering annotates the agent's pod with the Service-mode egresses
+// this node is eligible for and whose state the dataplane holds (steering
+// installed for every assigned egress IP), on change. It is not tied to the
+// assignment itself: implementations such as kube-vip (svc_election) assign
+// the address only once a node with a ready endpoint announces it.
+func (r *Reconciler) reportSteering(ctx context.Context, names []string) error {
+	if r.Cfg.PodName == "" || !r.lastValid {
+		return nil
+	}
+	names = slices.Clone(names)
+	sort.Strings(names)
+	val := strings.Join(names, ",")
+	if r.reported != nil && *r.reported == val {
+		return nil
+	}
+	var v any = val
+	if val == "" {
+		v = nil // remove the annotation
+	}
+	body, _ := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{egressv1.AnnotationSteering: v}}})
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: r.Cfg.PodName, Namespace: r.Cfg.Namespace}}
+	if err := r.Patch(ctx, pod, client.RawPatch(types.MergePatchType, body)); err != nil {
+		return fmt.Errorf("annotating own pod %s/%s with the steered egresses: %w", r.Cfg.Namespace, r.Cfg.PodName, err)
+	}
+	r.reported = &val
+	log.FromContext(ctx).Info("steering for announce mode Service", "egressnats", val)
+	return nil
 }
 
 // nodeInternalPrefixes returns every node InternalIP as a host prefix

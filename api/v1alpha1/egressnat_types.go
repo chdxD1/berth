@@ -29,6 +29,13 @@ const (
 	ConditionLoadBalancerAssigned = "LoadBalancerAssigned"
 )
 
+// AnnotationSteering is set by the berth agent on its own pod: the
+// comma-separated names of the EgressNATs in announce mode Service this node
+// is eligible for and has synced its dataplane for (steering installed for
+// every assigned egress IP). The controller marks a node's endpoint of an
+// EgressNAT's Service ready only when the EgressNAT is listed.
+const AnnotationSteering = "egress.berth.dev/steering"
+
 // AnnounceMode is how the egress IPs are attracted to the cluster.
 // +kubebuilder:validation:Enum=Builtin;Service
 type AnnounceMode string
