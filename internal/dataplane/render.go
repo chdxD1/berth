@@ -169,12 +169,39 @@ type Link struct {
 	Addr  string // address to ensure on the device (vrf: 127.0.0.1/8)
 }
 
-// Route is a desired route (always created with proto RouteProto).
+// Route is a desired route (always created with proto RouteProto). Exactly
+// one of the next-hop forms is used: Dev only, Via only, Dev with a seg6local
+// End.DT46 encap (DT46VRFTable), or Dev with an ip6 lwtunnel encap (EncapDst).
 type Route struct {
 	Family int
 	Table  int // 254 = main
 	Dst    netip.Prefix
-	Spec   []string // everything after the destination except table/proto
+	Dev    string     // output device
+	Via    netip.Addr // gateway
+	// DT46VRFTable != 0: "encap seg6local action End.DT46 vrftable N"
+	DT46VRFTable int
+	// EncapDst valid: "encap ip6 dst EncapDst hoplimit EncapHopLimit"
+	EncapDst      netip.Addr
+	EncapHopLimit uint8
+}
+
+// Spec renders the next hop in iproute2 syntax (everything after the
+// destination except table/proto), for logs and tests.
+func (r Route) Spec() []string {
+	var s []string
+	switch {
+	case r.DT46VRFTable != 0:
+		s = append(s, "encap", "seg6local", "action", "End.DT46", "vrftable", fmt.Sprint(r.DT46VRFTable))
+	case r.EncapDst.IsValid():
+		s = append(s, "encap", "ip6", "dst", r.EncapDst.String(), "hoplimit", fmt.Sprint(r.EncapHopLimit))
+	}
+	if r.Via.IsValid() {
+		s = append(s, "via", r.Via.String())
+	}
+	if r.Dev != "" {
+		s = append(s, "dev", r.Dev)
+	}
+	return s
 }
 
 // Key identifies a route for diffing.
@@ -261,7 +288,7 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 		// 127.0.0.1/8 and loose mode it passes without touching conf.all.
 		sysctls["net/ipv4/conf/"+VRFDev+"/rp_filter"] = "2"
 		d.Routes = append(d.Routes, Route{Family: 6, Table: 254, Dst: netip.PrefixFrom(s.LocalSID, 128),
-			Spec: []string{"encap", "seg6local", "action", "End.DT46", "vrftable", fmt.Sprint(VRFTable), "dev", VRFDev}})
+			DT46VRFTable: VRFTable, Dev: VRFDev})
 		for _, fam := range []int{4, 6} {
 			d.Rules = append(d.Rules, Rule{Family: fam, Pref: VRFRulePref, IIF: VRFDev, Table: 254})
 		}
@@ -278,7 +305,7 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 				seen[f.EgressIP] = true
 				fam := famOf(f.EgressIP)
 				d.Routes = append(d.Routes, Route{Family: fam, Table: 254, Dst: netip.PrefixFrom(f.EgressIP, f.EgressIP.BitLen()),
-					Spec: []string{"dev", EIPDev}})
+					Dev: EIPDev})
 				up, ok := facts.uplinkFor(f.EgressIP)
 				if !ok {
 					d.Warnings = append(d.Warnings, fmt.Sprintf("no device has a connected prefix containing %s; not answering ARP/NDP for it", f.EgressIP))
@@ -309,11 +336,12 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 			d.Links = append(d.Links, Link{Name: TunnelDev, Kind: "ip6tnl", MTU: mtu})
 			for _, r := range remotes {
 				d.Routes = append(d.Routes, Route{Family: 6, Table: 254, Dst: netip.PrefixFrom(r.SID, 128),
-					Spec: []string{"via", r.NodeAddr.String()}})
-				enc := []string{"encap", "ip6", "dst", r.SID.String(), "hoplimit", fmt.Sprint(TunnelHopLimit), "dev", TunnelDev}
-				d.Routes = append(d.Routes,
-					Route{Family: 4, Table: r.Table, Dst: netip.MustParsePrefix("0.0.0.0/0"), Spec: enc},
-					Route{Family: 6, Table: r.Table, Dst: netip.MustParsePrefix("::/0"), Spec: enc})
+					Via: r.NodeAddr})
+				enc := Route{EncapDst: r.SID, EncapHopLimit: TunnelHopLimit, Dev: TunnelDev}
+				v4, v6 := enc, enc
+				v4.Family, v4.Table, v4.Dst = 4, r.Table, netip.MustParsePrefix("0.0.0.0/0")
+				v6.Family, v6.Table, v6.Dst = 6, r.Table, netip.MustParsePrefix("::/0")
+				d.Routes = append(d.Routes, v4, v6)
 				for _, fam := range []int{4, 6} {
 					d.Rules = append(d.Rules, Rule{Family: fam, Pref: GatewayRulePref, Mark: r.Mark, MarkMask: opt.MarkMask, Table: r.Table})
 				}

@@ -1,6 +1,6 @@
 package dataplane
 
-// Pure diffing: Desired vs. what exists -> ordered ip commands.
+// Pure diffing: Desired vs. what exists -> ordered kernel operations.
 
 import (
 	"fmt"
@@ -8,16 +8,83 @@ import (
 	"strings"
 )
 
-// Cmd is one command line (argv; argv[0] is the binary).
-type Cmd []string
+// OpKind is the kind of one kernel change.
+type OpKind uint8
 
-func (c Cmd) String() string { return strings.Join(c, " ") }
+// Kernel changes, executed over rtnetlink (see Netlink).
+const (
+	OpLinkAdd      OpKind = iota + 1 // create Link (Name, Kind, Table)
+	OpLinkDel                        // delete Link.Name
+	OpLinkUp                         // set Link.MTU (when > 0) and bring Link.Name up
+	OpAddrReplace                    // ensure Link.Addr on Link.Name
+	OpRouteReplace                   // create or replace Route
+	OpRouteDel                       // delete Route (Family, Table, Dst)
+	OpRuleAdd                        // add Rule
+	OpRuleDel                        // delete Rule
+	OpProxyAdd                       // add the proxy neighbour entry Proxy
+	OpProxyDel                       // delete the proxy neighbour entry Proxy
+)
+
+// Op is one kernel change. Every object it creates carries RouteProto (routes,
+// rules, proxy entries) or a LinkPrefix name (devices).
+type Op struct {
+	Kind  OpKind
+	Link  Link
+	Route Route
+	Rule  Rule
+	Proxy Proxy
+}
+
+// String renders the iproute2 command equivalent to the operation (for logs,
+// error messages and tests; nothing is executed).
+func (o Op) String() string {
+	proto := strconv.Itoa(RouteProto)
+	var c []string
+	switch o.Kind {
+	case OpLinkAdd:
+		c = []string{"ip", "link", "add", o.Link.Name, "type", o.Link.Kind}
+		switch o.Link.Kind {
+		case "vrf":
+			c = append(c, "table", strconv.Itoa(o.Link.Table))
+		case "ip6tnl":
+			c = append(c, "mode", "any", "external")
+		}
+	case OpLinkDel:
+		c = []string{"ip", "link", "del", o.Link.Name}
+	case OpLinkUp:
+		c = []string{"ip", "link", "set", o.Link.Name}
+		if o.Link.MTU > 0 {
+			c = append(c, "mtu", strconv.Itoa(o.Link.MTU))
+		}
+		c = append(c, "up")
+	case OpAddrReplace:
+		c = []string{"ip", "addr", "replace", o.Link.Addr, "dev", o.Link.Name}
+	case OpRouteReplace:
+		c = append([]string{"ip", famFlag(o.Route.Family), "route", "replace", o.Route.Dst.String()}, o.Route.Spec()...)
+		c = append(c, "table", strconv.Itoa(o.Route.Table), "proto", proto)
+	case OpRouteDel:
+		c = []string{"ip", famFlag(o.Route.Family), "route", "del", o.Route.Dst.String(), "table", strconv.Itoa(o.Route.Table), "proto", proto}
+	case OpRuleAdd, OpRuleDel:
+		verb := "add"
+		if o.Kind == OpRuleDel {
+			verb = "del"
+		}
+		c = append(append([]string{"ip", famFlag(o.Rule.Family), "rule", verb}, ruleSel(o.Rule)...), "protocol", proto)
+	case OpProxyAdd:
+		c = []string{"ip", famFlag(famOf(o.Proxy.Addr)), "neigh", "add", "proxy", o.Proxy.Addr.String(), "dev", o.Proxy.Dev, "protocol", proto}
+	case OpProxyDel:
+		c = []string{"ip", famFlag(famOf(o.Proxy.Addr)), "neigh", "del", "proxy", o.Proxy.Addr.String(), "dev", o.Proxy.Dev}
+	default:
+		return fmt.Sprintf("op(%d)", o.Kind)
+	}
+	return strings.Join(c, " ")
+}
 
 // Plan is the ordered set of changes for one Apply.
 type Plan struct {
-	Links   []Cmd   // create / fix agent devices (before sysctls: per-device keys need the device)
-	Adds    []Cmd   // routes (replace), missing rules and proxy entries
-	Deletes []Cmd   // stale proxies, rules, routes, then devices
+	Links   []Op    // create / fix agent devices (before sysctls: per-device keys need the device)
+	Adds    []Op    // routes (replace), missing rules and proxy entries
+	Deletes []Op    // stale proxies, rules, routes, then devices
 	Added   []Proxy // proxy entries newly created (to be announced)
 }
 
@@ -38,26 +105,15 @@ func MakePlan(d Desired, links []LinkFact, cur Current) Plan {
 		want[l.Name] = true
 		ex, ok := have[l.Name]
 		if ok && (ex.Kind != l.Kind || (l.Kind == "vrf" && ex.Table != l.Table)) {
-			p.Links = append(p.Links, Cmd{"ip", "link", "del", l.Name})
+			p.Links = append(p.Links, Op{Kind: OpLinkDel, Link: Link{Name: l.Name}})
 			ok = false
 		}
 		if !ok {
-			add := Cmd{"ip", "link", "add", l.Name, "type", l.Kind}
-			switch l.Kind {
-			case "vrf":
-				add = append(add, "table", strconv.Itoa(l.Table))
-			case "ip6tnl":
-				add = append(add, "mode", "any", "external")
-			}
-			p.Links = append(p.Links, add)
+			p.Links = append(p.Links, Op{Kind: OpLinkAdd, Link: Link{Name: l.Name, Kind: l.Kind, Table: l.Table}})
 			ex = LinkFact{}
 		}
 		if !ex.Up || (l.MTU > 0 && ex.MTU != l.MTU) {
-			set := Cmd{"ip", "link", "set", l.Name}
-			if l.MTU > 0 {
-				set = append(set, "mtu", strconv.Itoa(l.MTU))
-			}
-			p.Links = append(p.Links, append(set, "up"))
+			p.Links = append(p.Links, Op{Kind: OpLinkUp, Link: Link{Name: l.Name, MTU: l.MTU}})
 		}
 		if l.Addr != "" {
 			found := false
@@ -67,19 +123,15 @@ func MakePlan(d Desired, links []LinkFact, cur Current) Plan {
 				}
 			}
 			if !found {
-				p.Links = append(p.Links, Cmd{"ip", "addr", "replace", l.Addr, "dev", l.Name})
+				p.Links = append(p.Links, Op{Kind: OpAddrReplace, Link: Link{Name: l.Name, Addr: l.Addr}})
 			}
 		}
 	}
 
-	proto := strconv.Itoa(RouteProto)
 	wantRoutes := map[string]bool{}
 	for _, r := range d.Routes {
 		wantRoutes[r.Key()] = true
-		c := Cmd{"ip", famFlag(r.Family), "route", "replace", r.Dst.String()}
-		c = append(c, r.Spec...)
-		c = append(c, "table", strconv.Itoa(r.Table), "proto", proto)
-		p.Adds = append(p.Adds, c)
+		p.Adds = append(p.Adds, Op{Kind: OpRouteReplace, Route: r})
 	}
 	haveRules := map[string]bool{}
 	for _, r := range cur.Rules {
@@ -89,7 +141,7 @@ func MakePlan(d Desired, links []LinkFact, cur Current) Plan {
 	for _, r := range d.Rules {
 		wantRules[r.Key()] = true
 		if !haveRules[r.Key()] {
-			p.Adds = append(p.Adds, append(append(Cmd{"ip", famFlag(r.Family), "rule", "add"}, ruleSel(r)...), "protocol", proto))
+			p.Adds = append(p.Adds, Op{Kind: OpRuleAdd, Rule: r})
 		}
 	}
 	haveProxies := map[string]bool{}
@@ -100,29 +152,29 @@ func MakePlan(d Desired, links []LinkFact, cur Current) Plan {
 	for _, x := range d.Proxies {
 		wantProxies[x.Key()] = true
 		if !haveProxies[x.Key()] {
-			p.Adds = append(p.Adds, Cmd{"ip", famFlag(famOf(x.Addr)), "neigh", "add", "proxy", x.Addr.String(), "dev", x.Dev, "protocol", proto})
+			p.Adds = append(p.Adds, Op{Kind: OpProxyAdd, Proxy: x})
 			p.Added = append(p.Added, x)
 		}
 	}
 
 	for _, x := range cur.Proxies {
 		if !wantProxies[x.Key()] {
-			p.Deletes = append(p.Deletes, Cmd{"ip", famFlag(famOf(x.Addr)), "neigh", "del", "proxy", x.Addr.String(), "dev", x.Dev})
+			p.Deletes = append(p.Deletes, Op{Kind: OpProxyDel, Proxy: x})
 		}
 	}
 	for _, r := range cur.Rules {
 		if !wantRules[r.Key()] {
-			p.Deletes = append(p.Deletes, append(append(Cmd{"ip", famFlag(r.Family), "rule", "del"}, ruleSel(r)...), "protocol", proto))
+			p.Deletes = append(p.Deletes, Op{Kind: OpRuleDel, Rule: r})
 		}
 	}
 	for _, r := range cur.Routes {
 		if !wantRoutes[r.Key()] {
-			p.Deletes = append(p.Deletes, Cmd{"ip", famFlag(r.Family), "route", "del", r.Dst.String(), "table", strconv.Itoa(r.Table), "proto", proto})
+			p.Deletes = append(p.Deletes, Op{Kind: OpRouteDel, Route: Route{Family: r.Family, Table: r.Table, Dst: r.Dst}})
 		}
 	}
 	for _, l := range links {
 		if strings.HasPrefix(l.Name, LinkPrefix) && !want[l.Name] {
-			p.Deletes = append(p.Deletes, Cmd{"ip", "link", "del", l.Name})
+			p.Deletes = append(p.Deletes, Op{Kind: OpLinkDel, Link: Link{Name: l.Name}})
 		}
 	}
 	return p

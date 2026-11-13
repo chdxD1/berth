@@ -1,9 +1,12 @@
 package dataplane
 
 // The Linux dataplane: a thin execution layer around the pure Render /
-// MakePlan functions. It shells out to nft, ip and conntrack and writes
-// sysctls under /proc/sys. All system access goes through System so tests
-// can fake it.
+// MakePlan functions. Devices, routes, rules and proxy neighbour entries are
+// programmed over rtnetlink (Netlink), conntrack is read and cleaned over
+// ctnetlink (Conntrack), sysctls are written under /proc/sys. The only
+// external binary is nft (System.Run): the table is loaded with `nft -f` as
+// one atomic transaction. All host access goes through these interfaces so
+// tests can fake it.
 
 import (
 	"bytes"
@@ -21,14 +24,25 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// System is the host access used by the Linux dataplane.
+// System is the nft and sysctl access of the Linux dataplane.
 type System interface {
 	// Run executes name with args, feeding stdin, and returns stdout. A non-zero
 	// exit returns an error that includes stderr.
 	Run(ctx context.Context, stdin string, name string, args ...string) (string, error)
+	// RunScratch runs the commands one after another in a new, empty network
+	// namespace and returns the stdout of the last one.
+	RunScratch(ctx context.Context, cmds ...ScratchCmd) (string, error)
 	ReadSysctl(path string) (string, error)
 	WriteSysctl(path, value string) error
 }
+
+// ScratchCmd is one command of System.RunScratch.
+type ScratchCmd struct {
+	Stdin string
+	Args  []string // Args[0] is the binary
+}
+
+func (c ScratchCmd) String() string { return strings.Join(c.Args, " ") }
 
 // Announcer tells neighbours that this node now answers for ip on dev
 // (gratuitous ARP / unsolicited neighbour advertisement).
@@ -53,6 +67,21 @@ func (e ExecSystem) Run(ctx context.Context, stdin, name string, args ...string)
 	return out.String(), nil
 }
 
+// RunScratch implements System.
+func (e ExecSystem) RunScratch(ctx context.Context, cmds ...ScratchCmd) (string, error) {
+	var out string
+	err := runInScratchNetns(func() error {
+		for _, c := range cmds {
+			var err error
+			if out, err = e.Run(ctx, c.Stdin, c.Args[0], c.Args[1:]...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
 func (e ExecSystem) path(p string) string {
 	root := e.ProcSys
 	if root == "" {
@@ -74,21 +103,24 @@ func (e ExecSystem) WriteSysctl(p, v string) error { return os.WriteFile(e.path(
 // CAP_NET_ADMIN / privileged).
 type Linux struct {
 	Sys      System
+	NL       Netlink
+	CT       Conntrack
 	Announce Announcer
 	Opt      Options
 	// UsageTTL bounds how long one conntrack dump per egress IP is reused.
 	UsageTTL time.Duration
 	Now      func() time.Time
 
-	mu       sync.Mutex
-	lastNFT  string // rendered script applied last
-	lastList string // `nft -s list table` right after that apply
-	ctCache  map[netip.Addr]ctCacheEntry
+	mu        sync.Mutex
+	lastNFT   string // rendered script applied last
+	lastList  string // `nft -s list table` right after that apply
+	ctCache   map[netip.Addr]ctCacheEntry
+	ctLogOnce [2]sync.Once // per family: log the conntrack filter mode once
 }
 
 type ctCacheEntry struct {
-	at      time.Time
-	entries []ctEntry
+	at    time.Time
+	ports []uint16 // sorted reply ports / echo ids of the entries with reply destination = the egress IP
 }
 
 // NewLinux returns the Linux dataplane with default options. It does not touch
@@ -100,7 +132,7 @@ func NewLinuxWithOptions(opt Options) (*Linux, error) {
 	if err := opt.validate(); err != nil {
 		return nil, err
 	}
-	return &Linux{Sys: ExecSystem{}, Announce: NewAnnouncer(), Opt: opt, UsageTTL: 3 * time.Second}, nil
+	return &Linux{Sys: ExecSystem{}, NL: newRTNL(), CT: newCTNetlink(), Announce: NewAnnouncer(), Opt: opt, UsageTTL: 3 * time.Second}, nil
 }
 
 func (l *Linux) now() time.Time {
@@ -110,26 +142,18 @@ func (l *Linux) now() time.Time {
 	return time.Now()
 }
 
-func (l *Linux) ip(ctx context.Context, args ...string) (string, error) {
-	return l.Sys.Run(ctx, "", "ip", args...)
-}
-
 // Facts gathers the host properties rendering needs.
 func (l *Linux) Facts(ctx context.Context) (Facts, error) {
-	out, err := l.ip(ctx, "-j", "-d", "addr", "show")
-	if err != nil {
-		return Facts{}, err
-	}
-	links, err := ParseLinks(out)
+	links, err := l.NL.Links(ctx)
 	if err != nil {
 		return Facts{}, err
 	}
 	f := Facts{Links: links}
-	if out, err := l.ip(ctx, "-4", "-j", "route", "show", "default"); err == nil {
-		f.DefaultDev4 = ParseDefaultDev(out)
+	if d, err := l.NL.DefaultDev(ctx, 4); err == nil {
+		f.DefaultDev4 = d
 	}
-	if out, err := l.ip(ctx, "-6", "-j", "route", "show", "default"); err == nil {
-		f.DefaultDev6 = ParseDefaultDev(out)
+	if d, err := l.NL.DefaultDev(ctx, 6); err == nil {
+		f.DefaultDev6 = d
 	}
 	return f, nil
 }
@@ -138,36 +162,18 @@ func (l *Linux) Facts(ctx context.Context) (Facts, error) {
 func (l *Linux) Current(ctx context.Context) (Current, error) {
 	var c Current
 	for _, fam := range []int{4, 6} {
-		ff := famFlag(fam)
-		out, err := l.ip(ctx, ff, "route", "show", "table", "all", "proto", fmt.Sprint(RouteProto))
+		o, err := l.NL.Owned(ctx, fam)
 		if err != nil {
 			return c, err
 		}
-		rs, err := ParseRoutes(fam, out)
-		if err != nil {
-			return c, err
-		}
-		c.Routes = append(c.Routes, rs...)
-		if out, err = l.ip(ctx, ff, "-j", "rule", "show"); err != nil {
-			return c, err
-		}
-		rules, err := ParseRules(fam, out)
-		if err != nil {
-			return c, err
-		}
-		c.Rules = append(c.Rules, rules...)
-		if out, err = l.ip(ctx, ff, "-j", "neigh", "show", "proxy"); err != nil {
-			return c, err
-		}
-		ps, err := ParseProxies(out)
-		if err != nil {
-			return c, err
-		}
-		c.Proxies = append(c.Proxies, ps...)
+		c.Routes = append(c.Routes, o.Routes...)
+		c.Rules = append(c.Rules, o.Rules...)
+		c.Proxies = append(c.Proxies, o.Proxies...)
 	}
 	return c, nil
 }
 
+// benignDeleteErr reports nft errors meaning "already gone".
 func benignDeleteErr(err error) bool {
 	s := err.Error()
 	for _, m := range []string{"No such file", "No such process", "Cannot find device", "does not exist", "No such device"} {
@@ -178,11 +184,11 @@ func benignDeleteErr(err error) bool {
 	return false
 }
 
-func (l *Linux) run(ctx context.Context, cmds []Cmd, tolerant bool) error {
+func (l *Linux) run(ctx context.Context, ops []Op, tolerant bool) error {
 	var errs []error
-	for _, c := range cmds {
-		if _, err := l.Sys.Run(ctx, "", c[0], c[1:]...); err != nil {
-			if tolerant && benignDeleteErr(err) {
+	for _, op := range ops {
+		if err := l.NL.Do(ctx, op); err != nil {
+			if tolerant && l.NL.IsNotFound(err) {
 				continue
 			}
 			errs = append(errs, err)
@@ -266,8 +272,9 @@ func (l *Linux) adoptable(ctx context.Context, script, listing string) bool {
 	if listing == "" {
 		return false
 	}
-	canon, err := l.Sys.Run(ctx, script, "unshare", "--net", "--", "sh", "-c",
-		fmt.Sprintf("nft -f - && nft -s list table %s %s", NFTFamily, NFTTable))
+	canon, err := l.Sys.RunScratch(ctx,
+		ScratchCmd{Stdin: script, Args: []string{"nft", "-f", "-"}},
+		ScratchCmd{Args: []string{"nft", "-s", "list", "table", NFTFamily, NFTTable}})
 	return err == nil && canon != "" && canonicalListing(canon) == canonicalListing(listing)
 }
 
@@ -338,29 +345,26 @@ func (l *Linux) Apply(ctx context.Context, s State) error {
 }
 
 // Usage implements Dataplane: live conntrack entries whose reply destination is
-// (egressIP, port / echo id in r). One dump per egress IP is cached briefly so
-// that the per-block calls of one sync share it.
+// (egressIP, port / echo id in r). One (kernel-filtered) dump per egress IP is
+// cached briefly so that the per-block calls of one sync share it.
 func (l *Linux) Usage(ctx context.Context, egressIP netip.Addr, r PortRange) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	egressIP = egressIP.Unmap()
 	now := l.now()
 	if l.ctCache == nil {
 		l.ctCache = map[netip.Addr]ctCacheEntry{}
 	}
 	c, ok := l.ctCache[egressIP]
 	if !ok || now.Sub(c.at) > l.UsageTTL {
-		fam := "ipv4"
-		if egressIP.Is6() {
-			fam = "ipv6"
-		}
-		out, err := l.Sys.Run(ctx, "", "conntrack", "-L", "-f", fam, "--reply-dst", egressIP.String())
+		ports, err := usagePorts(ctx, l.CT, egressIP, &l.ctLogOnce)
 		if err != nil {
 			return 0, err
 		}
-		c = ctCacheEntry{at: now, entries: ParseConntrack(out)}
+		c = ctCacheEntry{at: now, ports: ports}
 		l.ctCache[egressIP] = c
 	}
-	return countUsage(c.entries, egressIP, r), nil
+	return countPorts(c.ports, r), nil
 }
 
 // Cleanup implements Dataplane: removes the nft table, every route / rule /

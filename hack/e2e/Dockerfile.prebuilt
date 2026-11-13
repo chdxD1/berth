@@ -2,7 +2,7 @@
 # the host (hack/e2e/run.sh with PREBUILT=1).
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends nftables iproute2 conntrack ca-certificates \
+ && apt-get install -y --no-install-recommends nftables ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 COPY berth /usr/local/bin/berth
 COPY berth-cni /usr/local/bin/berth-cni

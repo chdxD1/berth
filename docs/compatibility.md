@@ -17,6 +17,7 @@ labelled as such.
 - [Cilium variant A: kube-proxy kept](#cilium-variant-a-kube-proxy-kept)
 - [Cilium variant B: kube-proxy replacement](#cilium-variant-b-kube-proxy-replacement)
 - [Changes on the berth side](#changes-on-the-berth-side)
+- [Netlink dataplane (no `ip` / `conntrack` binaries)](#netlink-dataplane-no-ip--conntrack-binaries)
 - [Known limitations](#known-limitations)
 
 ## Summary matrix
@@ -676,6 +677,57 @@ They caused failures that were not berth's:
 - SCTP probes keep stdin open for 4 s instead of 2 s. That tolerates one INIT
   retransmission (RTO.Initial 3 s), as the TCP probe tolerates one SYN
   retransmission (1 s).
+
+## Netlink dataplane (no `ip` / `conntrack` binaries)
+
+The agent programs links, addresses, routes, rules and proxy neighbour entries
+over rtnetlink and reads / deletes conntrack entries over ctnetlink; the only
+binary it executes is `nft`. The image ships `nftables` and `ca-certificates`
+only (`ip`, `conntrack` absent, checked in the built image). Design, kernel
+quirks and measurements: [hack/spike/NOTES.md](../hack/spike/NOTES.md),
+"Addendum: netlink".
+
+Kernel requirements are unchanged (nothing beyond what the dataplane
+already needed). The conntrack usage sample uses the kernel-side dump filter
+(`CTA_FILTER`, Linux >= 5.8) only for the address families where a probe at
+agent start (throwaway netns, synthetic entries) verified it; otherwise it
+filters in userspace with the same result. On Linux 5.10 to 7.0 the IPv6
+filter matches inverted (kernel bug), so IPv6 is filtered in userspace there;
+the agent logs the mode once per family (`conntrack usage sampling`).
+
+None of the tested CNIs uses netfilter conntrack marks (`ct mark` in nft,
+`CONNMARK` / `connmark` in iptables-nft and iptables-legacy): 0 rules on a
+worker with kindnet + kube-proxy, Calico v3.33.0 and Cilium A. Tagging flows
+with a ct mark was not needed anyway (see NOTES).
+
+Runs with this change (kernel 7.0, same environment as above):
+
+| run | alloc | matrix | negative | icmperr | bulk | failover | dest | leak | metrics | restart | final | total | elapsed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| kindnet, from scratch, Dockerfile build | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | 39/0 | 144/0 | 2/0 | **411/0/3** | 2087 s |
+| Calico v3.33.0, from scratch (`PREBUILT=1`) | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | 32/7 | 144/0 | 2/0 | 404/7/3 | 2490 s |
+| Calico, **partial** rerun `REUSE=1 ONLY=metrics` on the same cluster | | | | | | | | | 39/0 | | 2/0 | 41/0 | 276 s |
+| Cilium 1.20.4 A (`kubeproxy`), from scratch (`PREBUILT=1`) | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | 39/0 | 144/0 | 2/0 | **411/0/3** | 2307 s |
+
+The 7 Calico failures were the host disk running full during the metrics
+group (`promtool`: "mkdir /tmp/test_storage...: no space left on device"; the
+Prometheus checks then returned empty results). Dangling image layers of
+earlier builds were pruned and the metrics group passed on the same cluster
+(39/0). Cilium B (`kpr-legacy`) was not rerun.
+
+Agent upgrade under traffic (kindnet cluster after the full run): all agents
+rolled to the old image (previous commit, `ip` / `conntrack` exec), traffic
+started (long-lived TCP v4 and v6 sessions on both workers, 20 UDP flows per
+worker), then rolled to the new image. Result: the four sessions stayed alive
+on the same NAT port (longest echo gap 2 s); the PortBlock objects were
+identical before and after (names, UIDs, state), no block was released or
+claimed; `berth_node_ports_in_use` (IPv4) equalled the node's `conntrack -L`
+count of the block ports at every 2 s sample through the roll (21 = 21 on both
+workers). No ruleset change was involved, so existing flows needed no
+migration. A first attempt with an ad-hoc UDP generator lost the generator
+flows on one worker (11 of 20 already before the roll); its metric also
+matched the node's conntrack afterwards (1 = 1), and the run was repeated
+with the suite's load generator as above.
 
 ## Known limitations
 

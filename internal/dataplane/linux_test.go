@@ -3,35 +3,51 @@ package dataplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-// fakeSystem answers list commands from canned outputs and records every
-// other command.
+// fakeSystem is the fake host: System (nft outputs, sysctls) and Netlink
+// (links, owned objects). It answers list calls from its state and records
+// every change (nft commands, sysctl writes and netlink operations, the
+// latter rendered as their iproute2 equivalent) in one ordered log.
 type fakeSystem struct {
-	outputs map[string]string // "ip -4 -j rule show" -> json
+	outputs map[string]string // "nft -s list table inet berth" -> listing
+	scratch map[string]string // RunScratch commands joined with " && " -> output
 	fail    map[string]error  // command prefix -> error
 	cmds    []string
 	stdin   []string
 	sysctl  map[string]string
+	links   []LinkFact
+	defDev  map[int]string
+	owned   map[int]Current
 }
 
 func newFakeSystem() *fakeSystem {
-	return &fakeSystem{outputs: map[string]string{}, fail: map[string]error{}, sysctl: map[string]string{}}
+	return &fakeSystem{outputs: map[string]string{}, scratch: map[string]string{}, fail: map[string]error{}, sysctl: map[string]string{},
+		defDev: map[int]string{}, owned: map[int]Current{}}
+}
+
+func (f *fakeSystem) failed(c string) error {
+	for p, err := range f.fail {
+		if strings.HasPrefix(c, p) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (f *fakeSystem) Run(_ context.Context, stdin, name string, args ...string) (string, error) {
 	c := strings.Join(append([]string{name}, args...), " ")
-	for p, err := range f.fail {
-		if strings.HasPrefix(c, p) {
-			f.cmds = append(f.cmds, c)
-			return "", err
-		}
+	if err := f.failed(c); err != nil {
+		f.cmds = append(f.cmds, c)
+		return "", err
 	}
 	if out, ok := f.outputs[c]; ok {
 		return out, nil
@@ -39,14 +55,23 @@ func (f *fakeSystem) Run(_ context.Context, stdin, name string, args ...string) 
 	if strings.HasPrefix(c, "nft -s list") || strings.HasPrefix(c, "nft -j list") {
 		return "", errors.New("Error: No such file or directory")
 	}
-	if strings.Contains(c, " show") || strings.HasPrefix(c, "conntrack -L") {
-		return "", nil
-	}
 	f.cmds = append(f.cmds, c)
 	if stdin != "" {
 		f.stdin = append(f.stdin, stdin)
 	}
 	return "", nil
+}
+
+func (f *fakeSystem) RunScratch(_ context.Context, cmds ...ScratchCmd) (string, error) {
+	var parts []string
+	for _, c := range cmds {
+		parts = append(parts, c.String())
+	}
+	k := strings.Join(parts, " && ")
+	if err := f.failed(k); err != nil {
+		return "", err
+	}
+	return f.scratch[k], nil
 }
 
 func (f *fakeSystem) ReadSysctl(p string) (string, error) {
@@ -63,95 +88,130 @@ func (f *fakeSystem) WriteSysctl(p, v string) error {
 	return nil
 }
 
+func (f *fakeSystem) Links(context.Context) ([]LinkFact, error) { return slices.Clone(f.links), nil }
+
+func (f *fakeSystem) DefaultDev(_ context.Context, fam int) (string, error) {
+	return f.defDev[fam], nil
+}
+
+func (f *fakeSystem) Owned(_ context.Context, fam int) (Current, error) { return f.owned[fam], nil }
+
+func (f *fakeSystem) Do(_ context.Context, op Op) error {
+	c := op.String()
+	f.cmds = append(f.cmds, c)
+	return f.failed(c)
+}
+
+func (f *fakeSystem) IsNotFound(err error) bool {
+	return strings.Contains(err.Error(), "no such process")
+}
+
 type fakeAnnouncer struct{ got []string }
 
 func (f *fakeAnnouncer) Announce(_ context.Context, dev string, ip netip.Addr) {
 	f.got = append(f.got, dev+" "+ip.String())
 }
 
-const addrJSON = `[{"ifindex":1,"ifname":"lo","flags":["LOOPBACK","UP","LOWER_UP"],"mtu":65536,"address":"00:00:00:00:00:00","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8}]},
-{"ifindex":2,"ifname":"eth0","flags":["BROADCAST","MULTICAST","UP","LOWER_UP"],"mtu":1500,"address":"02:42:ac:12:00:04","linkinfo":{"info_kind":"veth"},"addr_info":[{"family":"inet","local":"172.18.0.4","prefixlen":16},{"family":"inet6","local":"fc00:f853:ccd:e793::4","prefixlen":64},{"family":"inet6","local":"fe80::42:acff:fe12:4","prefixlen":64}]}]`
+// fakeCT is an in-memory conntrack table.
+type fakeCT struct {
+	flows   []ctFlow
+	deleted []ctFlow
+	dumps   int
+	err     error
+}
+
+func (f *fakeCT) Dump(_ context.Context, flt ctFilter, fn func(*ctFlow)) (ctDumpStats, error) {
+	f.dumps++
+	if f.err != nil {
+		return ctDumpStats{}, f.err
+	}
+	var st ctDumpStats
+	for i := range f.flows {
+		st.Received++
+		if flt.match(&f.flows[i]) {
+			st.Matched++
+			fn(&f.flows[i])
+		}
+	}
+	return st, nil
+}
+
+func (f *fakeCT) Delete(_ context.Context, fl []ctFlow) (int, error) {
+	f.deleted = append(f.deleted, fl...)
+	return len(fl), nil
+}
+
+func baseLinks() []LinkFact {
+	return []LinkFact{
+		{Name: "lo", MTU: 65536, Up: true, MAC: "00:00:00:00:00:00", Addrs: []netip.Prefix{pfx("127.0.0.1/8")}},
+		{Name: "eth0", MTU: 1500, Up: true, MAC: "02:42:ac:12:00:04", Kind: "veth",
+			Addrs: []netip.Prefix{pfx("172.18.0.4/16"), pfx("fc00:f853:ccd:e793::4/64"), pfx("fe80::42:acff:fe12:4/64")}},
+	}
+}
 
 func newTestLinux() (*Linux, *fakeSystem, *fakeAnnouncer) {
 	fs := newFakeSystem()
-	fs.outputs["ip -j -d addr show"] = addrJSON
-	fs.outputs["ip -4 -j route show default"] = `[{"dst":"default","gateway":"172.18.0.1","dev":"eth0"}]`
-	fs.outputs["ip -6 -j route show default"] = `[{"dst":"default","gateway":"fc00:f853:ccd:e793::1","dev":"eth0"}]`
+	fs.links = baseLinks()
+	fs.defDev[4], fs.defDev[6] = "eth0", "eth0"
 	an := &fakeAnnouncer{}
 	l, _ := NewLinuxWithOptions(DefaultOptions())
-	l.Sys, l.Announce = fs, an
+	l.Sys, l.NL, l.CT, l.Announce = fs, fs, &fakeCT{}, an
 	return l, fs, an
 }
 
-func TestParsers(t *testing.T) {
-	links, err := ParseLinks(addrJSON)
-	if err != nil || len(links) != 2 || links[1].Name != "eth0" || !links[1].Up || links[1].MTU != 1500 || len(links[1].Addrs) != 3 || links[1].Kind != "veth" {
-		t.Fatalf("links %+v %v", links, err)
+// ctf makes a conntrack entry (reply port = translated port / echo id).
+func ctf(proto uint8, origSrc, origDst, replySrc, replyDst string, port uint16) ctFlow {
+	fl := ctFlow{Family: 4, Proto: proto, OrigSrc: a(origSrc), OrigDst: a(origDst), ReplySrc: a(replySrc), ReplyDst: a(replyDst),
+		ReplyPort: port, HasPort: proto != 41}
+	if fl.OrigSrc.Is6() {
+		fl.Family = 6
 	}
-	vrf, _ := ParseLinks(`[{"ifname":"berth-vrf","flags":["NOARP","MASTER"],"mtu":65575,"linkinfo":{"info_kind":"vrf","info_data":{"table":4600}},"addr_info":[]}]`)
-	if vrf[0].Kind != "vrf" || vrf[0].Table != 4600 || vrf[0].Up {
-		t.Fatalf("vrf %+v", vrf)
-	}
-	// Exact iproute2 6.1 output (its -j form repeats "dst" for the encap destination).
-	rs, err := ParseRoutes(4, "default  encap ip6 id 0 src :: dst fd5e:6e61:74::3 hoplimit 64 tc 0 dev berth-tnl table 21463 scope link \n172.18.255.235 dev berth-eip scope link \n")
-	if err != nil || len(rs) != 2 || rs[0].Key() != "4/21463/0.0.0.0/0" || rs[1].Key() != "4/254/172.18.255.235/32" {
-		t.Fatalf("routes %+v %v", rs, err)
-	}
-	rs6, err := ParseRoutes(6, "fd5e:6e61:74::4  encap seg6local action End.DT46 vrftable 4600 dev berth-vrf metric 1024 pref medium\n"+
-		"fd5e:6e61:74::3 via fc00:f853:ccd:e793::3 dev eth0 metric 1024 pref medium\n"+
-		"default  encap ip6 id 0 src :: dst fd5e:6e61:74::3 hoplimit 64 tc 0 dev berth-tnl table 21463 metric 1024 pref medium\n"+
-		"unicast 10::/64 dev x table main\n")
-	if err != nil || len(rs6) != 4 || rs6[0].Key() != "6/254/fd5e:6e61:74::4/128" || rs6[2].Key() != "6/21463/::/0" || rs6[3].Key() != "6/254/10::/64" {
-		t.Fatalf("routes6 %+v %v", rs6, err)
-	}
-	rules, err := ParseRules(4, `[{"priority":0,"src":"all","table":"local"},{"priority":100,"src":"all","fwmark":"0x95","fwmask":"0xff","table":"21397","protocol":"83"},
-		{"priority":900,"src":"all","iif":"berth-vrf","table":"main","protocol":"83"},{"priority":1000,"src":"all","table":"main","l3mdev":null,"protocol":"kernel"}]`)
-	if err != nil || len(rules) != 2 {
-		t.Fatalf("rules %+v %v", rules, err)
-	}
-	want := Rule{Family: 4, Pref: 100, Mark: 0x95, MarkMask: 0xff, Table: 21397}
-	if rules[0] != want || rules[1].Key() != (Rule{Family: 4, Pref: 900, IIF: VRFDev, Table: 254}).Key() {
-		t.Fatalf("rules %+v", rules)
-	}
-	ps, _ := ParseProxies(`[{"dst":"172.18.200.1","dev":"eth0","proxy":null,"protocol":"83"},{"dst":"10.0.0.9","dev":"eth0","proxy":null}]`)
-	if len(ps) != 1 || ps[0].Key() != "172.18.200.1%eth0" {
-		t.Fatalf("proxies %+v", ps)
-	}
-	if ParseDefaultDev(`[{"dst":"default","dev":"eth0"}]`) != "eth0" || ParseDefaultDev("") != "" {
-		t.Fatal("default dev")
+	fl.ref.orig = []byte(fmt.Sprintf("%d %s>%s %s>%s %d", proto, origSrc, origDst, replySrc, replyDst, port))
+	return fl
+}
+
+func TestUsageCountsReplyPortsOfTranslatedProtocols(t *testing.T) {
+	l, _, _ := newTestLinux()
+	l.CT = &fakeCT{flows: []ctFlow{
+		ctf(6, "10.244.1.2", "172.18.250.10", "172.18.250.10", "172.18.200.1", 1087),
+		ctf(17, "10.244.1.2", "172.18.250.10", "172.18.250.10", "172.18.200.1", 1024),
+		ctf(132, "10.244.1.2", "172.18.250.10", "172.18.250.10", "172.18.200.1", 4100),
+		ctf(1, "10.244.1.2", "172.18.250.10", "172.18.250.10", "172.18.200.1", 1050),
+		ctf(41, "10.244.1.2", "172.18.250.10", "172.18.250.10", "172.18.200.1", 0),    // not translated
+		ctf(33, "10.244.1.2", "172.18.250.10", "172.18.250.10", "172.18.200.1", 1030), // dccp: not translated
+		ctf(6, "10.244.1.9", "10.96.0.1", "172.18.0.3", "10.244.1.9", 1030),           // other reply destination
+		ctf(58, "fd00:10:244:1::2", "fc00::250:10", "fc00::250:10", "fc00:f853:ccd:e793::c8:1", 2050),
+	}}
+	for _, tc := range []struct {
+		ip   netip.Addr
+		r    PortRange
+		want int
+	}{{eip4, PortRange{1024, 1087}, 3}, {eip4, PortRange{4096, 4159}, 1}, {eip4, PortRange{1025, 1086}, 1}, {eip6, PortRange{2048, 2111}, 1}, {eip6, PortRange{1024, 1087}, 0}} {
+		n, err := l.Usage(context.Background(), tc.ip, tc.r)
+		if err != nil || n != tc.want {
+			t.Errorf("usage %s %v = %d, %v; want %d", tc.ip, tc.r, n, err, tc.want)
+		}
 	}
 }
 
-func TestParseConntrackAndUsage(t *testing.T) {
-	out := `tcp      6 117 TIME_WAIT src=10.244.1.2 dst=172.18.250.10 sport=40000 dport=9000 src=172.18.250.10 dst=172.18.200.1 sport=9000 dport=1087 [ASSURED] mark=0 use=1
-udp      17 29 src=10.244.1.2 dst=172.18.250.10 sport=5000 dport=9001 [UNREPLIED] src=172.18.250.10 dst=172.18.200.1 sport=9001 dport=1024 mark=0 use=1
-sctp     132 3 ESTABLISHED src=10.244.1.2 dst=172.18.250.10 sport=6000 dport=9002 src=172.18.250.10 dst=172.18.200.1 sport=9002 dport=4100 [ASSURED] mark=0 use=1
-icmp     1 29 src=10.244.1.2 dst=172.18.250.10 type=8 code=0 id=18681 src=172.18.250.10 dst=172.18.200.1 type=0 code=0 id=1050 mark=0 use=1
-unknown  41 590 src=fc00::4 dst=fd5e::2 src=fd5e::2 dst=fc00::4 mark=0 use=1
-tcp      6 86399 ESTABLISHED src=10.244.1.9 dst=10.96.0.1 sport=1 dport=443 src=172.18.0.3 dst=10.244.1.9 sport=6443 dport=1 [ASSURED] mark=0 use=1
-`
-	es := ParseConntrack(out)
-	if len(es) != 5 {
-		t.Fatalf("entries %+v", es)
-	}
-	if n := countUsage(es, eip4, PortRange{1024, 1087}); n != 3 {
-		t.Fatalf("usage %d", n)
-	}
-	if n := countUsage(es, eip4, PortRange{4096, 4159}); n != 1 {
-		t.Fatalf("usage %d", n)
-	}
-	v6 := `icmpv6   58 29 src=fd00:10:244:1::2 dst=fc00::250:10 type=128 code=0 id=7 src=fc00::250:10 dst=fc00:f853:ccd:e793::c8:1 type=129 code=0 id=2050 mark=0 use=1`
-	if n := countUsage(ParseConntrack(v6), eip6, PortRange{2048, 2111}); n != 1 {
-		t.Fatalf("v6 usage %d", n)
+func TestCountPorts(t *testing.T) {
+	ports := []uint16{1, 5, 5, 9, 10, 65535}
+	for _, tc := range []struct {
+		r    PortRange
+		want int
+	}{{PortRange{0, 0}, 0}, {PortRange{5, 5}, 2}, {PortRange{2, 9}, 3}, {PortRange{10, 65535}, 2}, {PortRange{0, 65535}, 6}, {PortRange{11, 100}, 0}} {
+		if n := countPorts(ports, tc.r); n != tc.want {
+			t.Errorf("%v: %d want %d", tc.r, n, tc.want)
+		}
 	}
 }
 
 func TestUsageCachesOneDumpPerSync(t *testing.T) {
-	l, fs, _ := newTestLinux()
+	l, _, _ := newTestLinux()
 	clk := time.Unix(1000, 0)
 	l.Now = func() time.Time { return clk }
-	calls := 0
-	fs.outputs["conntrack -L -f ipv4 --reply-dst 172.18.200.1"] = "udp 17 29 src=10.244.1.2 dst=1.1.1.1 sport=5 dport=53 src=1.1.1.1 dst=172.18.200.1 sport=53 dport=1030 mark=0 use=1\n"
+	ct := &fakeCT{flows: []ctFlow{ctf(17, "10.244.1.2", "1.1.1.1", "1.1.1.1", "172.18.200.1", 1030)}}
+	l.CT = ct
 	count := func(r PortRange) int {
 		n, err := l.Usage(context.Background(), eip4, r)
 		if err != nil {
@@ -159,33 +219,19 @@ func TestUsageCachesOneDumpPerSync(t *testing.T) {
 		}
 		return n
 	}
-	wrap := &countingSystem{System: fs, n: &calls}
-	l.Sys = wrap
-	if count(PortRange{1024, 1087}) != 1 || count(PortRange{4096, 4159}) != 0 || calls != 1 {
-		t.Fatalf("calls=%d", calls)
+	if count(PortRange{1024, 1087}) != 1 || count(PortRange{4096, 4159}) != 0 || ct.dumps != 1 {
+		t.Fatalf("dumps=%d", ct.dumps)
 	}
 	clk = clk.Add(10 * time.Second)
 	count(PortRange{1024, 1087})
-	if calls != 2 {
-		t.Fatalf("cache must expire, calls=%d", calls)
+	if ct.dumps != 2 {
+		t.Fatalf("cache must expire, dumps=%d", ct.dumps)
 	}
-	fs.fail["conntrack"] = errors.New("boom")
+	ct.err = errors.New("boom")
 	clk = clk.Add(10 * time.Second)
 	if _, err := l.Usage(context.Background(), eip4, PortRange{1024, 1087}); err == nil {
 		t.Fatal("want error")
 	}
-}
-
-type countingSystem struct {
-	System
-	n *int
-}
-
-func (c *countingSystem) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
-	if name == "conntrack" {
-		*c.n++
-	}
-	return c.System.Run(ctx, stdin, name, args...)
 }
 
 func TestApplyFreshGatewaySource(t *testing.T) {
@@ -233,76 +279,39 @@ func TestApplyFreshGatewaySource(t *testing.T) {
 
 // existingFor makes the fake report the objects of d as already present.
 func existingFor(fs *fakeSystem, d Desired, nftListing string) {
-	var links []string
-	links = append(links, strings.TrimSuffix(strings.TrimPrefix(addrJSON, "["), "]"))
+	fs.links = baseLinks()
 	for _, l := range d.Links {
 		mtu := l.MTU
 		if mtu == 0 {
 			mtu = 1500
 		}
-		j := `{"ifname":"` + l.Name + `","flags":["UP"],"mtu":` + itoa(mtu) + `,"linkinfo":{"info_kind":"` + l.Kind + `","info_data":{"table":` + itoa(l.Table) + `}},"addr_info":[`
+		lf := LinkFact{Name: l.Name, Kind: l.Kind, Table: l.Table, MTU: mtu, Up: true}
 		if l.Addr != "" {
-			j += `{"family":"inet","local":"127.0.0.1","prefixlen":8}`
+			lf.Addrs = []netip.Prefix{pfx(l.Addr)}
 		}
-		links = append(links, j+`]}`)
+		fs.links = append(fs.links, lf)
 	}
-	fs.outputs["ip -j -d addr show"] = "[" + strings.Join(links, ",") + "]"
-	var r4, r6, ru4, ru6, p4, p6 []string
-	for _, r := range d.Routes {
-		j := r.Dst.String() + " " + strings.Join(r.Spec, " ")
-		if r.Table != 254 {
-			j += " table " + itoa(r.Table)
+	fs.owned = map[int]Current{}
+	for _, fam := range []int{4, 6} {
+		var c Current
+		for _, r := range d.Routes {
+			if r.Family == fam {
+				c.Routes = append(c.Routes, r)
+			}
 		}
-		if r.Family == 4 {
-			r4 = append(r4, j)
-		} else {
-			r6 = append(r6, j)
+		for _, r := range d.Rules {
+			if r.Family == fam {
+				c.Rules = append(c.Rules, r)
+			}
 		}
+		for _, p := range d.Proxies {
+			if famOf(p.Addr) == fam {
+				c.Proxies = append(c.Proxies, p)
+			}
+		}
+		fs.owned[fam] = c
 	}
-	for _, r := range d.Rules {
-		j := `{"priority":` + itoa(r.Pref) + `,"table":"` + itoa(r.Table) + `","protocol":"83"`
-		if r.IIF != "" {
-			j += `,"iif":"` + r.IIF + `"`
-		}
-		if r.MarkMask != 0 {
-			j += `,"fwmark":"0x` + strings.TrimLeft(hex(r.Mark), "0") + `","fwmask":"0x` + hex(r.MarkMask) + `"`
-		}
-		j += "}"
-		if r.Family == 4 {
-			ru4 = append(ru4, j)
-		} else {
-			ru6 = append(ru6, j)
-		}
-	}
-	for _, p := range d.Proxies {
-		j := `{"dst":"` + p.Addr.String() + `","dev":"` + p.Dev + `","protocol":"83"}`
-		if p.Addr.Is4() {
-			p4 = append(p4, j)
-		} else {
-			p6 = append(p6, j)
-		}
-	}
-	arr := func(x []string) string { return "[" + strings.Join(x, ",") + "]" }
-	fs.outputs["ip -4 route show table all proto 83"] = strings.Join(r4, "\n")
-	fs.outputs["ip -6 route show table all proto 83"] = strings.Join(r6, "\n")
-	fs.outputs["ip -4 -j rule show"] = arr(ru4)
-	fs.outputs["ip -6 -j rule show"] = arr(ru6)
-	fs.outputs["ip -4 -j neigh show proxy"] = arr(p4)
-	fs.outputs["ip -6 -j neigh show proxy"] = arr(p6)
 	fs.outputs["nft -s list table inet berth"] = nftListing
-}
-
-func hex(v uint32) string {
-	const digits = "0123456789abcdef"
-	s := ""
-	for v > 0 {
-		s = string(digits[v%16]) + s
-		v /= 16
-	}
-	if s == "" {
-		return "0"
-	}
-	return s
 }
 
 func TestApplyIsIdempotentAndKeepsTable(t *testing.T) {
@@ -341,7 +350,7 @@ func TestApplyIsIdempotentAndKeepsTable(t *testing.T) {
 // reloading it (counters survive), and replaces a different one.
 func TestApplyAdoptsIdenticalTableAfterRestart(t *testing.T) {
 	st := stateGatewaySource()
-	adopt := "unshare --net -- sh -c nft -f - && nft -s list table inet berth"
+	adopt := "nft -f - && nft -s list table inet berth"
 	for _, tc := range []struct {
 		name, canon string
 		reload      bool
@@ -350,7 +359,7 @@ func TestApplyAdoptsIdenticalTableAfterRestart(t *testing.T) {
 		d := render(t, st)
 		existingFor(fs, d, "LISTING")
 		if tc.canon != "" {
-			fs.outputs[adopt] = tc.canon
+			fs.scratch[adopt] = tc.canon
 		} else {
 			fs.fail[adopt] = errors.New("unshare: operation not permitted")
 		}
@@ -426,7 +435,12 @@ func TestApplyRecreatesWrongLink(t *testing.T) {
 	d := render(t, stateSource())
 	_, fs, _ := newTestLinux()
 	existingFor(fs, d, "")
-	links, _ := ParseLinks(strings.Replace(fs.outputs["ip -j -d addr show"], `"table":4600`, `"table":4700`, 1))
+	links := slices.Clone(fs.links)
+	for i := range links {
+		if links[i].Name == VRFDev {
+			links[i].Table = 4700
+		}
+	}
 	p := MakePlan(d, links, Current{})
 	got := []string{}
 	for _, c := range p.Links {
@@ -440,7 +454,7 @@ func TestApplyRecreatesWrongLink(t *testing.T) {
 func TestCleanup(t *testing.T) {
 	l, fs, _ := newTestLinux()
 	existingFor(fs, render(t, stateGatewaySource()), "LISTING")
-	fs.fail["ip -6 route del fd5e:6e61:74::242:ac12:4/128"] = errors.New("RTNETLINK answers: No such process")
+	fs.fail["ip -6 route del fd5e:6e61:74::242:ac12:4/128"] = errors.New("no such process")
 	if err := l.Cleanup(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -460,6 +474,10 @@ func TestCleanup(t *testing.T) {
 // run as root inside a throwaway network namespace:
 //
 //	sudo ip netns add srv6t && sudo BERTH_NETNS_TEST=1 ip netns exec srv6t ./dataplane.test -test.run NetnsIntegration -test.v
+//
+// Besides convergence and cleanup it checks that every object created over
+// netlink reads back (netlink decode) exactly as rendered, and that iproute2
+// shows the same objects.
 func TestNetnsIntegration(t *testing.T) {
 	if os.Getenv("BERTH_NETNS_TEST") != "1" || os.Geteuid() != 0 {
 		t.Skip("set BERTH_NETNS_TEST=1 and run as root in a scratch netns")
@@ -473,12 +491,26 @@ func TestNetnsIntegration(t *testing.T) {
 	}
 	sh("ip link add eth0 type dummy 2>/dev/null; ip link set lo up; ip link set eth0 up; ip addr replace 172.18.0.4/16 dev eth0; ip -6 addr replace fc00:f853:ccd:e793::4/64 dev eth0 nodad;" +
 		"ip route replace default via 172.18.0.1; ip -6 route replace default via fc00:f853:ccd:e793::1")
+	ctx := context.Background()
+	// RunScratch (the adoption probe) runs in a fresh netns, never in ours,
+	// and leaves the calling goroutine's netns alone
+	self := func() string { s, _ := os.Readlink("/proc/thread-self/ns/net"); return s }
+	mine := self()
+	for i := 0; i < 2; i++ {
+		ns, err := ExecSystem{}.RunScratch(ctx, ScratchCmd{Args: []string{"readlink", "/proc/self/ns/net"}},
+			ScratchCmd{Args: []string{"readlink", "/proc/self/ns/net"}})
+		if err != nil || strings.TrimSpace(ns) == "" || strings.TrimSpace(ns) == mine || self() != mine {
+			t.Fatalf("scratch netns %q (ours %q, now %q): %v", ns, mine, self(), err)
+		}
+	}
 	l, err := NewLinuxWithOptions(DefaultOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	l.Announce = &fakeAnnouncer{}
-	ctx := context.Background()
+	if f, err := l.Facts(ctx); err != nil || f.DefaultDev4 != "eth0" || f.DefaultDev6 != "eth0" {
+		t.Fatalf("facts %+v %v", f, err)
+	}
 	handle := ""
 	for i, s := range []State{stateGatewaySource(), stateMultiBlock(), stateUnavailable(), stateDestinations(), stateGateway(), stateUnavailable(), stateGatewaySource()} {
 		if err := l.Apply(ctx, s); err != nil {
@@ -503,14 +535,47 @@ func TestNetnsIntegration(t *testing.T) {
 		if got := sh("nft -s list table inet berth"); canonicalListing(got) != canonicalListing(string(fresh)) {
 			t.Fatalf("apply %d: in-place result differs from a fresh load:\n%s\n---\n%s", i, got, fresh)
 		}
+		// netlink round trip: what the kernel reports is exactly what was rendered
+		facts, err := l.Facts(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := Render(Normalize(s), l.Opt, facts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur, err := l.Current(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range cur.Routes {
+			if cur.Routes[i].Via.IsValid() {
+				cur.Routes[i].Dev = "" // the kernel resolved the gateway's device
+			}
+		}
+		if got, want := sortedStrings(cur.Routes, routeString), sortedStrings(d.Routes, routeString); got != want {
+			t.Fatalf("apply %d: routes read back differ:\n%s\n--- want\n%s", i, got, want)
+		}
+		if got, want := sortedStrings(cur.Rules, Rule.Key), sortedStrings(d.Rules, Rule.Key); got != want {
+			t.Fatalf("apply %d: rules read back differ:\n%s\n--- want\n%s", i, got, want)
+		}
+		if got, want := sortedStrings(cur.Proxies, Proxy.Key), sortedStrings(d.Proxies, Proxy.Key); got != want {
+			t.Fatalf("apply %d: proxies read back differ:\n%s\n--- want\n%s", i, got, want)
+		}
+		for _, want := range d.Links {
+			lf, ok := facts.link(want.Name)
+			if !ok || lf.Kind != want.Kind || lf.Table != want.Table || !lf.Up || (want.MTU > 0 && lf.MTU != want.MTU) {
+				t.Fatalf("apply %d: link %+v read back as %+v", i, want, lf)
+			}
+		}
 		// A second Apply must find nothing to change but route replaces.
-		cs := &recordingSystem{System: l.Sys}
-		l.Sys = cs
+		rec := &recorder{System: l.Sys, Netlink: l.NL}
+		l.Sys, l.NL = rec, rec
 		if err := l.Apply(ctx, s); err != nil {
 			t.Fatalf("re-apply: %v", err)
 		}
-		l.Sys = cs.System
-		for _, c := range cs.changes {
+		l.Sys, l.NL = rec.System, rec.Netlink
+		for _, c := range rec.changes {
 			if !strings.Contains(c, "route replace") {
 				t.Errorf("not converged, re-apply ran: %s", c)
 			}
@@ -518,35 +583,86 @@ func TestNetnsIntegration(t *testing.T) {
 		// drift (a stray element) must be repaired by the next in-place update
 		sh("nft add element inet berth g0_v4_pods '{ 10.244.9.9 }' 2>/dev/null; true")
 	}
-	out := sh("ip -6 route show proto 83; ip rule show; ip neigh show proxy; ip -6 neigh show proxy; ip -d link show berth-tnl; nft list table inet berth")
-	for _, want := range []string{"End.DT46 vrftable 4600", "fwmark 0xd4/0xff lookup 21460", "172.18.200.1 dev eth0", "fc00:f853:ccd:e793::c8:1 dev eth0", "ip6tnl external any", "mtu 1460", "to_n149"} {
+	out := sh("ip -6 route show proto 83; ip route show table all proto 83; ip -6 route show table all proto 83; ip rule show; ip -6 rule show; ip neigh show proxy; ip -6 neigh show proxy; ip -d link show berth-tnl; ip -d link show berth-vrf; ip addr show berth-vrf; nft list table inet berth")
+	for _, want := range []string{"End.DT46 vrftable 4600 dev berth-vrf", "fwmark 0xd4/0xff lookup 21460 proto 83", "iif berth-vrf lookup main proto 83",
+		"172.18.200.1 dev eth0 proxy", "fc00:f853:ccd:e793::c8:1 dev eth0 proxy", "ip6tnl external any", "mtu 1460",
+		"encap ip6 id 0 src :: dst fd5e:6e61:74::242:ac12:3 hoplimit 64 tc 0 dev berth-tnl table 21460 scope link", "172.18.200.1 dev berth-eip scope link",
+		"fd5e:6e61:74::242:ac12:3 via fc00:f853:ccd:e793::3 dev eth0", "vrf table 4600", "inet 127.0.0.1/8 scope host berth-vrf", "to_n149"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
 		}
 	}
+	if strings.Contains(out, "brd 127.255.255.255") {
+		t.Errorf("the VRF address must not get a broadcast address (iproute2 parity):\n%s", out)
+	}
+	// An agent restart (new process, no lastNFT) adopts the identical table:
+	// the scratch netns probe must work and nothing is reloaded. (The loop
+	// left a stray element behind; converge first.)
+	if err := l.Apply(ctx, stateGatewaySource()); err != nil {
+		t.Fatal(err)
+	}
+	l2, _ := NewLinuxWithOptions(DefaultOptions())
+	l2.Announce = &fakeAnnouncer{}
+	rec := &recorder{System: l2.Sys, Netlink: l2.NL}
+	l2.Sys, l2.NL = rec, rec
+	if err := l2.Apply(ctx, stateGatewaySource()); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rec.changes {
+		if !strings.Contains(c, "route replace") {
+			t.Errorf("restart did not adopt the converged state, ran: %s", c)
+		}
+	}
+	if l2.lastNFT == "" || strings.SplitN(sh("nft -a list table inet berth | head -1"), "\n", 2)[0] != handle {
+		t.Fatal("restart did not adopt the table")
+	}
 	if err := l.Cleanup(ctx); err != nil {
 		t.Fatal(err)
 	}
-	left := sh("ip route show table all proto 83; ip -6 route show table all proto 83; ip rule show | grep 'proto 83' || true; ip neigh show proxy; ip -6 neigh show proxy; ip link show | grep berth || true; nft list tables")
+	left := sh("ip route show table all proto 83; ip -6 route show table all proto 83; ip rule show | grep 'proto 83' || true; ip -6 rule show | grep 'proto 83' || true; ip neigh show proxy; ip -6 neigh show proxy; ip link show | grep berth || true; nft list tables")
 	if strings.TrimSpace(left) != "" {
 		t.Fatalf("leftovers after cleanup:\n%s", left)
 	}
+	// a second Cleanup finds nothing and does not fail
+	if err := l.Cleanup(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
-type recordingSystem struct {
+func routeString(r Route) string {
+	return fmt.Sprintf("%s %s", r.Key(), strings.Join(r.Spec(), " "))
+}
+
+func sortedStrings[T any](xs []T, f func(T) string) string {
+	var s []string
+	for _, x := range xs {
+		s = append(s, f(x))
+	}
+	slices.Sort(s)
+	return strings.Join(s, "\n")
+}
+
+// recorder records the changes of the real system.
+type recorder struct {
 	System
+	Netlink
 	changes []string
 }
 
-func (r *recordingSystem) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
+func (r *recorder) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
 	c := strings.Join(append([]string{name}, args...), " ")
-	if !strings.Contains(c, " show") && !strings.Contains(c, "-s list") {
+	if !strings.Contains(c, "-s list") && !strings.Contains(c, "-j list") {
 		r.changes = append(r.changes, c)
 	}
 	return r.System.Run(ctx, stdin, name, args...)
 }
 
-func (r *recordingSystem) WriteSysctl(p, v string) error {
+func (r *recorder) WriteSysctl(p, v string) error {
 	r.changes = append(r.changes, "sysctl "+p+"="+v)
 	return r.System.WriteSysctl(p, v)
+}
+
+func (r *recorder) Do(ctx context.Context, op Op) error {
+	r.changes = append(r.changes, op.String())
+	return r.Netlink.Do(ctx, op)
 }

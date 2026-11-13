@@ -153,7 +153,7 @@ func describe(d Desired) string {
 		w("sysctl " + s.Path + "=" + s.Value)
 	}
 	for _, r := range d.Routes {
-		w("route -" + itoa(r.Family) + " " + r.Dst.String() + " " + strings.Join(r.Spec, " ") + " table " + itoa(r.Table))
+		w("route -" + itoa(r.Family) + " " + r.Dst.String() + " " + strings.Join(r.Spec(), " ") + " table " + itoa(r.Table))
 	}
 	for _, r := range d.Rules {
 		w("rule -" + itoa(r.Family) + " " + strings.Join(ruleSel(r), " "))

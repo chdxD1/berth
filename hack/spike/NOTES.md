@@ -317,3 +317,84 @@ ip6 saddr @g0_v6_pods ip6 daddr vmap @g0_v6_dst
 - Each `jump` target is an ordinary SNAT chain (`meta l4proto {...} snat ... to EIP:range`, or a numgen vmap over block chains).
 - One-line chains `chain x { ... }` are a syntax error (see gotcha 6); the renderer writes chains on separate lines.
 - Test-harness gotcha: a world with several addresses breaks SCTP (multi-homed association, replies may come from another address) and wildcard UDP6 replies (source selection). Bind SCTP listeners per address and mark secondary IPv6 addresses deprecated (`preferred_lft 0`).
+
+## Addendum: netlink instead of `ip`, `conntrack` and `sysctl`
+The agent no longer executes `ip` or `conntrack`; the only binary it runs is `nft` (the table is
+loaded as one atomic `nft -f` transaction, as kube-proxy's nftables backend does). The image
+ships `nftables` and `ca-certificates` only. Verified on kernel 7.0 (root tests in
+`internal/dataplane`, run in a scratch netns, plus the kind e2e suite, see docs/compatibility.md).
+
+**rtnetlink** (`internal/dataplane/netlink_linux.go`, `github.com/vishvananda/netlink` v1.3.1):
+links (vrf, dummy, ip6tnl `external`), addresses, route replace/delete, rules; the plan is a
+list of typed operations whose `String()` is the equivalent iproute2 command (logs, tests).
+Each object created over netlink reads back exactly as rendered (netlink decode) and shows in
+iproute2 6.19 exactly like the iproute2-created object did, including
+`encap seg6local action End.DT46 vrftable 4600 dev berth-vrf` and
+`default encap ip6 id 0 src :: dst <SID> hoplimit 64 tc 0 dev berth-tnl table N scope link`
+(`TestNetnsIntegration`). Things to keep identical to iproute2:
+- IPv4 routes without a gateway get `scope link` (iproute2 does that implicitly).
+- `127.0.0.1/8` on the VRF gets `scope host` and no broadcast address (the library computes a
+  broadcast address unless one is given; `0.0.0.0` means none).
+- `ip6tnl external`: iproute2 sends only `IFLA_IPTUN_COLLECT_METADATA`, so the library's
+  `FlowBased: true` (same single attribute) is equivalent; `mode any` is the kernel default.
+- Route deletes must carry `RT_SCOPE_NOWHERE`: the library copies the route's scope (0 =
+  universe) into the delete message, which would not match the `scope link` routes.
+
+Library gaps worked around (hand-rolled on the library's `nl` package):
+- `SEG6_LOCAL_ACTION_END_DT46` (16) is not defined; the encoder takes the number as is.
+- `IP6tnlEncap` (`encap ip6`): the encoder writes a 20-byte SRC attribute with no address when
+  `Src` is unset, and the decoder returns an error for the TC / FLAGS attributes the kernel
+  always dumps (and reads the 8-byte ID from a 4-byte slice). The agent has its own encap type
+  that sends only DST and HOPLIMIT, like iproute2.
+- Route dumps are decoded by the agent (prefix, table, protocol, oif, gateway, the two encaps),
+  so a foreign route with an attribute the library cannot decode never fails `Apply`. This also
+  replaces the text parsing that iproute2's duplicate `"dst"` key in `-j` output forced.
+- Proxy neighbour entries: the library neither sets nor reads `NDA_PROTOCOL`; add, delete and
+  dump (`ndm_flags = NTF_PROXY`) are hand-rolled.
+
+**Sysctls** were already written to `/proc/sys` directly; nothing changed.
+
+**Adoption probe after a restart**: the probe that loads the rendered table into a throwaway
+netns used `unshare --net -- sh -c 'nft -f - && nft -s list table'`. It now runs both `nft`
+commands from a goroutine locked to an OS thread that called `unshare(CLONE_NEWNET)` (children
+fork from the calling thread and inherit its netns; the thread is discarded afterwards). One
+`nft -s -f -` with `list table` appended to the script does not work: the listing inside the
+batch is taken before the commit and misses the rules.
+
+**ctnetlink** (`internal/dataplane/ctnetlink_linux.go`, raw `NETLINK_NETFILTER` sockets, no
+library): dumps are parsed in place from one reused 64 KiB buffer (no allocation per entry);
+entries are deleted one by one by sending back the dump's raw `CTA_TUPLE_ORIG`, `CTA_ZONE` and
+`CTA_ID` (any protocol, any zone; an entry replaced in the meantime is not touched).
+- Usage sample = one dump per egress IP with `CTA_FILTER` on the reply destination
+  (Linux >= 5.8): the kernel still walks the whole table, but serialises and copies only the
+  matching entries. Count semantics unchanged: reply destination = EIP, reply port (tcp, udp,
+  sctp) or echo id (icmp, icmpv6) inside the block, all zones.
+- **Kernel bug**: `ctnetlink_filter_match_tuple()` compares IPv6 addresses with
+  `!ipv6_addr_cmp(...)`, i.e. inverted (present in v5.10, v6.1, v6.12 and v7.0; fixed in master
+  after 7.0). A filtered IPv6 dump returns exactly the entries whose address differs. Seen
+  here: filter reply-dst = A returned only the entries of B. Kernels < 5.8 ignore `CTA_FILTER`
+  silently. Neither case can be detected from the result alone (an inverted filter on a table
+  with only our entries returns nothing, i.e. usage 0, i.e. premature release). So the agent
+  probes once per process in a throwaway netns (two synthetic entries per family, three filter
+  shapes) and uses the kernel filter only for families where it returned exactly the expected
+  entry; otherwise it dumps the family and filters in userspace. Every entry is re-checked in
+  userspace in both modes. On this kernel: IPv4 kernel-filtered, IPv6 userspace. The probe takes
+  about 250 ms (netns setup/teardown), once.
+- Measured (`TestConntrackLargeTable`, scratch netns, 200 000 unrelated entries + 3 000 of ours on
+  one EIP, `nf_conntrack_max` raised to 262144 for the test, mean of 10 samples):
+
+  | usage sample of one EIP | wall | CPU (user + sys) | Go allocations |
+  |---|---|---|---|
+  | old: exec `conntrack -L -f ipv4 --reply-dst EIP` (1.4.7 from the old image) + text parse | 463.5 ms | 465.1 ms (207.0 + 258.1) | 6 088 (5.0 MiB), 472 KB of text |
+  | new: ctnetlink, kernel filter | 59.8 ms | 59.3 ms (1.1 + 58.2) | 67 (0.1 MiB) |
+  | new: ctnetlink, userspace filter (fallback, IPv6 here) | 280.5 ms | 279.7 ms (33.7 + 246.0) | 2 835 (0.3 MiB) |
+
+  All three returned the exact per-block counts (1024, 1024, 952, 0). The remaining ~58 ms are
+  the kernel's walk over the table, which every dump pays whatever the filter.
+- Alternatives considered: (a) tagging connections at SNAT time (`ct mark` / `ct label`) and
+  filtering on `CTA_MARK`: the kernel walk stays the same (the mark is compared per entry like
+  the tuple), so no gain over the reply-destination filter, plus a ruleset change, ct-mark
+  coexistence with the CNIs and untagged entries after an upgrade (undercount). (b) event-driven
+  counting (NEW/DESTROY groups): avoids the walk, but still needs periodic full dumps to correct
+  drift and ENOBUFS loss under churn; not worth the state for a sample taken every few seconds
+  once the dump costs ~60 ms on a 200k-entry table.

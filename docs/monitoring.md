@@ -171,7 +171,7 @@ series can be larger than `ports_in_use`.
 | `berth_hold_release_seconds` | histogram | - | Time a held packet waited until it was released. |
 | `berth_cni_requests_total` | counter | command, result | CNI requests handled by the agent. `result` is `ok`, `error` or (new) `timeout`: the agent answered 503 because the dataplane did not cover the pod in time. |
 | `berth_cni_add_seconds` | histogram | - | Time a CNI ADD of a selected pod waited for the dataplane. |
-| `berth_conntrack_flushes_total` | counter | reason | conntrack deletions for pod addresses (`leaked`, `deleted`). |
+| `berth_conntrack_flushes_total` | counter | reason | conntrack entries deleted for pod addresses (`leaked`: left un-NATed before the pod's rules existed, `deleted`: NATed flows of a removed pod). |
 | `berth_cni_chain_reasserts_total` | counter | - | Re-asserts of the berth entry in the CNI conflist. |
 | `berth_cni_chain_gap_seconds` | histogram | - | Time between a rewrite of the conflist and the re-assert. |
 
@@ -351,7 +351,7 @@ groups:
 | `BerthSelectedPodsWithoutBlock` | pods selected by an egress run on a node that has no active block of the family for 2 min | their traffic follows `onUnavailable`; check the claims and the API server |
 | `BerthLeakGuardDropping` | the leak guard dropped packets in the last 10 min | expected briefly after pod starts with `Drop` and no chain plugin; persistent drops mean no block or flows that cannot be SNATed |
 | `BerthHoldTimeouts` | held packets timed out or overflowed in the last 10 min | no block arrived within `--hold-timeout`; see `PortsExhausted` events |
-| `BerthUsageSamplingFailing` | 3 or more failed conntrack samples in 10 min | `conntrack` missing or failing on the node: blocks do not grow, drain or release |
+| `BerthUsageSamplingFailing` | 3 or more failed conntrack samples in 10 min | the ctnetlink dump fails on the node (agent log, `V(1)` "dataplane usage unavailable"; e.g. missing `CAP_NET_ADMIN` or `nf_conntrack_netlink`): blocks do not grow, drain or release |
 | `BerthUsageSampleStale` | no successful usage sample for 5 min while the node owns blocks | as above, or the agent is stuck |
 | `BerthDataplaneApplyFailing` | 3 or more failed applies in 10 min | agent logs; nothing new takes effect on the node |
 | `BerthDataplaneApplyStale` | no successful apply for 5 min | the agent is down, stuck or failing (it applies at least every `--resync-period`) |
@@ -412,8 +412,14 @@ sum by (node, egress) (increase(berth_block_claims_total{result="claimed"}[1h]))
 - The state gauges describe what the agent decided in its last sync: they
   follow the PortBlock objects (and are verified against them in the e2e
   group), not the kernel. `berth_node_ports_in_use` is read from the
-  conntrack table (cached for 3 s) and agrees with `conntrack -L` within a few
-  entries (the e2e group compares both).
+  conntrack table over ctnetlink (one dump per egress IP, cached for 3 s) and
+  agrees with `conntrack -L` run on the node within a few entries (the e2e
+  group compares both). The dump is filtered in the kernel (`CTA_FILTER` on
+  the reply destination) where a probe at agent start verified that this
+  works, and in userspace otherwise; the agent logs the mode once per family
+  ("conntrack usage sampling", `filter`). Linux 5.10 to 7.0 match IPv6
+  addresses in that filter inverted, so IPv6 is filtered in userspace there
+  (see hack/spike/NOTES.md, "Addendum: netlink").
 - A failing usage sample removes the `ports_in_use` and `utilization_ratio`
   series of that family instead of reporting 0: an unknown value is not zero.
   `conntrack_usage_errors_total` and the `last_success` timestamp show it.
