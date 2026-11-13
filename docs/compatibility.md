@@ -1,6 +1,6 @@
 # CNI compatibility
 
-How srv6-nat behaves next to kindnet, Calico and Cilium, as measured by the
+How berth behaves next to kindnet, Calico and Cilium, as measured by the
 kind end-to-end suite (`hack/e2e/run.sh`). This includes behaviour while each
 component is restarted under traffic. Every number here comes from an actual
 run on the machine in [Test environment](#test-environment). Partial runs are
@@ -16,7 +16,7 @@ labelled as such.
 - [Calico](#calico)
 - [Cilium variant A: kube-proxy kept](#cilium-variant-a-kube-proxy-kept)
 - [Cilium variant B: kube-proxy replacement](#cilium-variant-b-kube-proxy-replacement)
-- [Changes on the srv6-nat side](#changes-on-the-srv6-nat-side)
+- [Changes on the berth side](#changes-on-the-berth-side)
 - [Known limitations](#known-limitations)
 
 ## Summary matrix
@@ -78,7 +78,7 @@ Runs during the leak-protection work (PASS/FAIL/XFAIL), before the final runs ab
 | Calico full #2 | 371/1/3 | **product**: agent error "10-calico.conflist: EOF": calico's install-cni writes in place and the agent read the truncated file. It is now retried, and only an error if it lasts more than 5 s. The gap is now measured from the first event |
 | Cilium A full (shakedown) | 372/0/3 | binary before the gap-measurement change |
 | final round 1: kindnet, Calico | 372/0/3, 372/0/3 | superseded by the event-rate-limit fix below |
-| final round 1: Cilium A | aborted at setup | harness: with the srv6-nat entry in Cilium's ConfigMap before the agent existed, every pod start failed; Cilium endpoints churned and `cilium status --wait` timed out after 10 min. The harness now adds the entry after the agents run ([cni-chaining.md](cni-chaining.md#native-mode)) |
+| final round 1: Cilium A | aborted at setup | harness: with the berth entry in Cilium's ConfigMap before the agent existed, every pod start failed; Cilium endpoints churned and `cilium status --wait` timed out after 10 min. The harness now adds the entry after the agents run ([cni-chaining.md](cni-chaining.md#native-mode)) |
 | final round 1: Cilium A (rerun) | 371/1/3 | one agent error line whose text the harness did not capture (it now prints error texts); not seen again in 2 later Cilium runs |
 | final round 1: Cilium B partial | 303/1/3 | **product**: no `LeakGuardDrop` event. `PortsExhausted` on every sync used up client-go's per-object event burst. It is now rate-limited, and guard counters are also observed when an Apply fails |
 
@@ -188,7 +188,7 @@ How to read this table:
 - **kindnet's v6 columns** (about 2 s) come from IPv6 neighbour resolution of
   the pod's gateway at pod start: the first IPv6 packet of any new pod, an
   unselected one included, waited about 1 s (`ip -6 neigh` INCOMPLETE ->
-  REACHABLE). This is not srv6-nat.
+  REACHABLE). This is not berth.
 
 ### Exhaustion, agent down, restarts
 
@@ -234,7 +234,7 @@ About these rows:
 
 ## How to rerun
 
-Each command creates the kind cluster `srv6nat` from scratch and deletes an
+Each command creates the kind cluster `berth` from scratch and deletes an
 existing one first. Only one cluster exists at a time.
 
 ```sh
@@ -281,10 +281,10 @@ scenario once for each of these restarts:
 
 | scenario | how |
 |---|---|
-| `agent@source delete` | delete the srv6-nat agent pod on the remote source node; wait for the DaemonSet's replacement to be Ready |
+| `agent@source delete` | delete the berth agent pod on the remote source node; wait for the DaemonSet's replacement to be Ready |
 | `agent@source kill-9` | `pkill -9` of the agent process on that node; kubelet restarts the container |
 | `agent@gateway delete` / `kill-9` | the same on the current gateway node |
-| `controller` | `kubectl rollout restart deploy/srv6-nat-controller` |
+| `controller` | `kubectl rollout restart deploy/berth-controller` |
 | `kube-proxy` | `rollout restart ds/kube-proxy`; skipped when there is no kube-proxy (Cilium KPR) |
 | `cni <name>` | kindnet: `ds/kindnet`; Calico: `ds/calico-node` + `deploy/calico-kube-controllers`; Cilium: `ds/cilium` + `deploy/cilium-operator` |
 | `all at once` | all of the above restarted together (agents DaemonSet, controller, kube-proxy, CNI) |
@@ -298,7 +298,7 @@ During each scenario:
   block usage, and a higher rate makes the agent correctly claim a second
   block, which changes the dataplane during the scenario.
 - One control session runs from an *unselected* pod on each of those two
-  nodes. It is NATed by the CNI, not by srv6-nat.
+  nodes. It is NATed by the CNI, not by berth.
 - The run starts from a quiet allocation state: one block per family per
   node, none draining.
 
@@ -323,12 +323,12 @@ Checks per scenario (group `restart`):
 4. PortBlocks are the same objects: same names and UIDs, nothing re-claimed.
 5. Per node, our dataplane is unchanged byte for byte:
    - nft table handle (detects a delete+recreate) and the stateless ruleset;
-   - `srv6nat-*` devices including ifindex (detects recreation);
+   - `berth-*` devices including ifindex (detects recreation);
    - routes, rules and proxy entries with protocol 83.
 6. The `sid_rx` nft counter of the remote source nodes did not go backwards
    (it is not reset).
 7. On every node, the CNI plugin's registrations (files under
-   `/run/srv6-nat/registrations`) of pods that still exist are all still
+   `/run/berth/registrations`) of pods that still exist are all still
    there. A pod the restart itself deleted, such as the old controller pod,
    is correctly unregistered by CNI DEL. 3 checks per scenario: 144 restart
    checks instead of 120.
@@ -341,11 +341,11 @@ run the gateway role stayed where it was, so the 25 s bound was never used.
 
 - Versions: kindnetd v20250512-df8de77b (kind v0.30.0 default) with
   kube-proxy (iptables mode).
-- Required settings, CNI side: none. srv6-nat side: none.
+- Required settings, CNI side: none. berth side: none.
 
 Final from-scratch run (with leak protection, CNI chain `auto`): **372 PASS / 0 FAIL / 3 XFAIL** (1636 s). Per group: alloc 8/0, matrix 24/0, negative 7/0, icmperr 6/0, bulk 6/0, failover 19/0, dest 93/0, leak 63/0/3 XFAIL, restart 144/0, final 2/0.
 
-Failover timeline: agent removal requested t=0, agent pod gone +3s, old dataplane wiped +5s, lease acquired by srv6nat-worker2 +15s (= 12s after the old agent stopped).
+Failover timeline: agent removal requested t=0, agent pod gone +3s, old dataplane wiped +5s, lease acquired by berth-worker2 +15s (= 12s after the old agent stopped).
 
 | restart scenario | restart took | gateway | longest echo gap (4 sessions) | retransmits pod/world | new conns during restart |
 |---|---|---|---|---|---|
@@ -358,7 +358,7 @@ Failover timeline: agent removal requested t=0, agent pod gone +3s, old dataplan
 | cni kindnet | 6.17s | stayed | 0.27 s | 0/0 | 31/31 |
 | all at once | 21.24s | stayed | 0.36 s | 0/0 | 47/47 |
 
-No session exceeded the 1.0 s bound; the explained-stall rule was not used. "agent@source delete" took 13.24 s in this run (the replacement agent pod was Ready late; 2.5 s in the previous runs). The sessions were not affected. "all at once" now takes about 20 s instead of 7.5 s: the restarted controller pod's sandbox goes through the srv6-nat plugin while the agents restart too, so kubelet retries it (failurePolicy Fail, [cni-chaining.md](cni-chaining.md#failure-modes)).
+No session exceeded the 1.0 s bound; the explained-stall rule was not used. "agent@source delete" took 13.24 s in this run (the replacement agent pod was Ready late; 2.5 s in the previous runs). The sessions were not affected. "all at once" now takes about 20 s instead of 7.5 s: the restarted controller pod's sandbox goes through the berth plugin while the agents restart too, so kubelet retries it (failurePolicy Fail, [cni-chaining.md](cni-chaining.md#failure-modes)).
 
 ## Calico
 
@@ -372,14 +372,14 @@ No session exceeded the 1.0 s bound; the explained-stall rule was not used. "age
     `encapsulation: VXLANCrossSubnet` and `natOutgoing: Enabled`.
 - APIServer, Goldmane and Whisker were not installed. kube-proxy kept (iptables mode).
 - Required settings, CNI side: none beyond a normal dual-stack install. Felix
-  defaults were used, including `chainInsertMode: Insert`. srv6-nat side: none.
+  defaults were used, including `chainInsertMode: Insert`. berth side: none.
 
 Why it works:
 - Felix's `cali-nat-outgoing` MASQUERADE sits in the iptables-nft `ip nat` /
   `ip6 nat` POSTROUTING chains at priority `srcnat` (100). Our SNAT chain is a
   separate table at `srcnat - 10`, so it runs first.
 - Once a NAT binding exists for the connection, later nat chains at the same
-  hook are not evaluated. Observed on a worker: `table inet srv6nat ... type
+  hook are not evaluated. Observed on a worker: `table inet berth ... type
   nat hook postrouting priority srcnat - 10` next to `table ip nat ... priority
   srcnat` holding `cali-nat-outgoing ... -j MASQUERADE --random-fully`.
   World saw the EIP, never the node IP, for selected pods.
@@ -388,14 +388,14 @@ Why it works:
   their own hook priority.
 - Calico's marks (0x10000/0x1b0000, mask 0xffff0000 by default) do not
   overlap our steering mask 0xff.
-- Felix does not touch the `srv6nat-*` devices, routes in tables 4600/21249+,
+- Felix does not touch the `berth-*` devices, routes in tables 4600/21249+,
   or rules with protocol 83.
-- The de-NATed return packet (in `srv6nat-vrf`, out `cali*`) is accepted by
+- The de-NATed return packet (in `berth-vrf`, out `cali*`) is accepted by
   Calico's `cali-tw-*` chain as RELATED/ESTABLISHED.
 
 Final from-scratch run (with leak protection, CNI chain `auto`): **372 PASS / 0 FAIL / 3 XFAIL** (1794 s). Per group: alloc 8/0, matrix 24/0, negative 7/0, icmperr 6/0, bulk 6/0, failover 19/0, dest 93/0, leak 63/0/3 XFAIL, restart 144/0, final 2/0.
 
-Failover timeline: agent removal requested t=0, agent pod gone +2s, old dataplane wiped +5s, lease acquired by srv6nat-worker2 +14s (= 12s after the old agent stopped).
+Failover timeline: agent removal requested t=0, agent pod gone +2s, old dataplane wiped +5s, lease acquired by berth-worker2 +14s (= 12s after the old agent stopped).
 
 | restart scenario | restart took | gateway | longest echo gap (4 sessions) | retransmits pod/world | new conns during restart |
 |---|---|---|---|---|---|
@@ -422,7 +422,7 @@ No session exceeded the 1.0 s bound; the explained-stall rule was not used.
   - **`sctp.enabled=true`**.
 - Required settings, CNI side:
   - **`sctp.enabled=true`**. Without it Cilium drops all SCTP from pods,
-    srv6-nat or not. With default Cilium settings the run was 168/24; 22 of
+    berth or not. With default Cilium settings the run was 168/24; 22 of
     those failures were SCTP. The unselected pod failed the same way.
     `cilium-dbg monitor --type drop`:
     `xx drop (CT: Unknown L4 protocol) ... file bpf_lxc.c:499 ... 10.244.1.247:55202 -> 172.18.255.245:9002 sctp`.
@@ -431,7 +431,7 @@ No session exceeded the 1.0 s bound; the explained-stall rule was not used.
     10.0.0.0/8 and fd02::/104, not kubeadm's cluster CIDR. The harness now
     refuses to run if pod IPs fall outside the excluded pod CIDRs
     (`check_pod_cidrs`).
-- Required settings, srv6-nat side: none.
+- Required settings, berth side: none.
 
 Notes:
 - Even with `kubeProxyReplacement=false`, Cilium 1.20 translates ClusterIPs
@@ -443,7 +443,7 @@ Notes:
 
 Final from-scratch run (with leak protection, CNI chain `native` via `cni.configMap`): **372 PASS / 0 FAIL / 3 XFAIL** (2040 s). Per group: alloc 8/0, matrix 24/0, negative 7/0, icmperr 6/0, bulk 6/0, failover 19/0, dest 93/0, leak 63/0/3 XFAIL, restart 144/0, final 2/0.
 
-Failover timeline: agent removal requested t=0, agent pod gone +2s, old dataplane wiped +5s, lease acquired by srv6nat-worker2 +19s (= 17s after the old agent stopped).
+Failover timeline: agent removal requested t=0, agent pod gone +2s, old dataplane wiped +5s, lease acquired by berth-worker2 +19s (= 17s after the old agent stopped).
 
 | restart scenario | restart took | gateway | longest echo gap (4 sessions) | retransmits pod/world | new conns during restart |
 |---|---|---|---|---|---|
@@ -460,22 +460,22 @@ Sessions above the 1.0 s bound that passed by the explained-stall rule (0 retran
 - cni cilium: client-w1 v4 1.42 s, v6 1.22 s (control 1.01 s); client-w2 v4 2.02 s, v6 1.69 s (control 1.61 s)
 - all at once: client-w1 v4 2.69 s, v6 2.10 s (control 1.29 s); client-w2 v4 1.22 s, v6 1.56 s (control 1.30 s)
 
-These gaps are longer than in the earlier run (1.10-1.14 s; the cause of the difference was not investigated). The evidence is the same as there: no retransmission on either end, and traffic srv6-nat never touches stalled as well.
+These gaps are longer than in the earlier run (1.10-1.14 s; the cause of the difference was not investigated). The evidence is the same as there: no retransmission on either end, and traffic berth never touches stalled as well.
 
 ## Cilium variant B: kube-proxy replacement
 
 kind with `kubeProxyMode: none`. Common settings as in variant A, plus
 `kubeProxyReplacement=true`, `bpf.masquerade=true`,
-`k8sServiceHost=srv6nat-control-plane`, `k8sServicePort=6443`.
+`k8sServiceHost=berth-control-plane`, `k8sServicePort=6443`.
 
 ### Pure defaults (eBPF host routing + BPF masquerade): unsupported
 
 `CILIUM_MODE=kpr`. Cilium status on a worker:
 
 ```
-KubeProxyReplacement:   True   [eth0 ... (Direct Routing), srv6nat-vrf 127.0.0.1]
+KubeProxyReplacement:   True   [eth0 ... (Direct Routing), berth-vrf 127.0.0.1]
 Routing:                Network: Tunnel [vxlan]   Host: BPF
-Masquerading:           BPF   [eth0, srv6nat-vrf]   10.244.2.0/24 fd00:10:244:2::/64
+Masquerading:           BPF   [eth0, berth-vrf]   10.244.2.0/24 fd00:10:244:2::/64
 ```
 
 Partial run (`ONLY="alloc matrix negative icmperr bulk"`): 23 PASS / 30 FAIL.
@@ -502,7 +502,7 @@ Evidence that the pod's packets never reach netfilter:
   eth0, and `bpf_host` on eth0 does the BPF masquerade on egress.
 
 Why this cannot work with the netfilter design:
-- srv6-nat's SNAT is an nft `nat` postrouting chain. Its port-block mapping
+- berth's SNAT is an nft `nat` postrouting chain. Its port-block mapping
   lives in netfilter conntrack, which also de-NATs the SRv6-decapsulated
   return packet in the VRF's prerouting.
 - With eBPF host routing, pod egress never enters the host stack, so neither
@@ -560,7 +560,7 @@ Candidates considered:
   native-routing CIDR) do not help, per the evidence above.
 
 In the pure-defaults run, Cilium's runtime device detection had added
-`srv6nat-vrf` (which carries 127.0.0.1/8 for IPv4 rp_filter) to its
+`berth-vrf` (which carries 127.0.0.1/8 for IPv4 rp_filter) to its
 KPR/masquerade devices. In the `kpr-legacy` cluster, status listed only `eth0`
 right after the run started. No check was affected either way. Operators who
 want to rule it out can pin Cilium's `devices` to the uplink (not tested).
@@ -570,7 +570,7 @@ want to rule it out can pin Cilium's `devices` to the uplink (not tested).
 Restarting `cilium-agent` loads and compiles BPF and saturates both CPUs of
 this host for a few seconds. In a dedicated experiment the cilium pod on one
 worker was deleted three times, with sessions from both an unselected pod
-(Cilium masquerade, no srv6-nat) and a selected pod on that worker:
+(Cilium masquerade, no berth) and a selected pod on that worker:
 
 | round | unselected v4 | unselected v6 | selected v4 | selected v6 | retransmits |
 |---|---|---|---|---|---|
@@ -578,11 +578,11 @@ worker was deleted three times, with sessions from both an unselected pod
 | 2 | 0.70 s | **1.25 s** | 0.64 s | 0.73 s | 0 |
 | 3 | 0.45 s | 0.41 s | 0.35 s | 0.36 s | 0 |
 
-The stall hits traffic that srv6-nat never touches just as hard, with zero
+The stall hits traffic that berth never touches just as hard, with zero
 retransmissions, so it is host scheduling, not the data path. That is the
 basis of the "explained stall" rule in [the restart group](#the-restart-group).
 
-## Changes on the srv6-nat side
+## Changes on the berth side
 
 1. **Gateway agent restart blipped traffic** (fixed, `internal/agent/election.go`).
    - Root cause: `LeaseElector.Sync` started the acquire/renew loop in a
@@ -609,11 +609,11 @@ basis of the "explained stall" rule in [the restart group](#the-restart-group).
    `internal/dataplane/linux.go`).
    - The first sync of a new process always reloaded the table: a new table
      handle, and `sid_rx` back to 0. The restart group observed this with the
-     old image as `sid_rx counter kept srv6nat-worker 30 -> 0` and a changed
+     old image as `sid_rx counter kept berth-worker 30 -> 0` and a changed
      table handle.
    - Fix: on the first sync, if the table exists, the agent loads the
      rendered script into a throwaway network namespace
-     (`unshare --net -- sh -c 'nft -f - && nft -s list table inet srv6nat'`)
+     (`unshare --net -- sh -c 'nft -f - && nft -s list table inet berth'`)
      and compares that canonical listing with the kernel's. If they are
      identical it adopts the table instead of replacing it. Any difference or
      error falls back to the atomic replace.
@@ -659,7 +659,7 @@ replacing it (same handle), with the new ruleset.
   neighbour entries, so the first connections to its addresses hung for about
   8 s. The world's addresses are flushed from the nodes' neighbour tables on start.
 
-They caused failures that were not srv6-nat's:
+They caused failures that were not berth's:
 - `put_file` via `kubectl exec -i` stdin sometimes wrote an empty file under
   load. Content now goes base64-encoded on the command line, and its size is
   verified.
@@ -682,7 +682,7 @@ They caused failures that were not srv6-nat's:
 - **Cilium with eBPF host routing** (the KPR default) is unsupported, see
   above. Use `bpf.hostLegacyRouting=true`. Calico eBPF mode is expected to be
   in the same class (not run).
-- **Cilium needs `sctp.enabled=true`** for SCTP, independent of srv6-nat.
+- **Cilium needs `sctp.enabled=true`** for SCTP, independent of berth.
 - **Pod CIDR knowledge**: the EgressNAT's `excludedCIDRs` must cover the
   CNI's real pod ranges. Watch for IPAM modes that do not use the kubeadm
   cluster CIDR, such as Cilium cluster-pool or extra Calico pools.

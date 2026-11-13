@@ -17,9 +17,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	egressv1 "github.com/srv6-nat/srv6-nat/api/v1alpha1"
-	"github.com/srv6-nat/srv6-nat/internal/alloc"
-	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
+	"github.com/chdxD1/berth/internal/alloc"
+	"github.com/chdxD1/berth/internal/dataplane"
 )
 
 var t0 = time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
@@ -84,7 +84,7 @@ func newEnv(t *testing.T, objs ...client.Object) *env {
 	e := &env{t: t, c: c, dp: dataplane.NewFake(), el: &fakeElector{leader: map[string]bool{}}, clk: t0}
 	cfg := DefaultConfig()
 	cfg.NodeName = "n1"
-	cfg.Namespace = "srv6-nat-system"
+	cfg.Namespace = "berth-system"
 	e.r = &Reconciler{Client: c, Cfg: cfg, DP: e.dp, Elector: e.el, Recorder: record.NewFakeRecorder(100), Now: func() time.Time { return e.clk }}
 	return e
 }

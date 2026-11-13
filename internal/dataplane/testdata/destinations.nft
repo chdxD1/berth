@@ -1,5 +1,5 @@
-# managed by srv6-nat (node w1); updated in place, do not edit
-table inet srv6nat {
+# managed by berth (node w1); updated in place, do not edit
+table inet berth {
 	counter drop_v4_alpha {
 	}
 	counter hold_v4_alpha {

@@ -21,10 +21,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
-	egressv1 "github.com/srv6-nat/srv6-nat/api/v1alpha1"
-	"github.com/srv6-nat/srv6-nat/internal/cni"
-	"github.com/srv6-nat/srv6-nat/internal/cnichain"
-	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
+	"github.com/chdxD1/berth/internal/cni"
+	"github.com/chdxD1/berth/internal/cnichain"
+	"github.com/chdxD1/berth/internal/dataplane"
 )
 
 // Options are the agent's optional components.
@@ -90,7 +90,7 @@ func Setup(mgr ctrl.Manager, cfg Config, dp dataplane.Dataplane, opts Options) e
 	}
 	r := &Reconciler{
 		Client: mgr.GetClient(), Cfg: cfg, DP: dp, Elector: elector,
-		Recorder: mgr.GetEventRecorderFor("srv6-nat-agent"), APIReader: mgr.GetAPIReader(), TriggerFn: poke, M: nm,
+		Recorder: mgr.GetEventRecorderFor("berth-agent"), APIReader: mgr.GetAPIReader(), TriggerFn: poke, M: nm,
 	}
 	reg, errs := cni.OpenRegistry(opts.RegistryDir)
 	for _, err := range errs {

@@ -65,7 +65,7 @@ func (i *Installer) now() time.Time {
 	return time.Now()
 }
 
-// InstallBinary copies PluginSrc to BinDir/srv6-nat if the content differs
+// InstallBinary copies PluginSrc to BinDir/berth if the content differs
 // (temp file + rename: a running plugin process is never disturbed).
 func (i *Installer) InstallBinary() (bool, error) {
 	src, err := os.ReadFile(i.PluginSrc)
@@ -93,7 +93,7 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 			uid, gid = s[0], s[1]
 		}
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".srv6-nat-*.tmp")
+	f, err := os.CreateTemp(filepath.Dir(path), ".berth-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -175,7 +175,7 @@ func (i *Installer) Ensure() (string, bool, error) {
 		i.suspended = now.Add(i.fightBackoff())
 		i.patches = nil
 		i.mu.Unlock()
-		return name, false, fmt.Errorf("%s was rewritten %d times within %s after srv6-nat chained into it: another component (e.g. Cilium's CNI config manager) owns it; not patching it again before %s; use --cni-chain=native",
+		return name, false, fmt.Errorf("%s was rewritten %d times within %s after berth chained into it: another component (e.g. Cilium's CNI config manager) owns it; not patching it again before %s; use --cni-chain=native",
 			name, i.fightMax()+1, i.fightWindow(), i.suspended.Format(time.RFC3339))
 	}
 	i.mu.Unlock()
@@ -231,7 +231,7 @@ func (i *Installer) Run(ctx context.Context) error {
 				data, _ := os.ReadFile(filepath.Join(i.ConfDir, name))
 				if !HasEntry(data) && warned != name+string(data) {
 					warned = name + string(data)
-					i.Log.Info("WARNING: native CNI chaining selected but the active CNI configuration does not end with the srv6-nat plugin: pods on this node are not gated", "file", name)
+					i.Log.Info("WARNING: native CNI chaining selected but the active CNI configuration does not end with the berth plugin: pods on this node are not gated", "file", name)
 				}
 			}
 			select {
@@ -293,7 +293,7 @@ func (i *Installer) Run(ctx context.Context) error {
 			if !since.IsZero() {
 				gap = i.now().Sub(since)
 			}
-			i.Log.Info("chained srv6-nat into the CNI configuration", "file", name, "trigger", why, "sinceChangeMs", gap.Milliseconds())
+			i.Log.Info("chained berth into the CNI configuration", "file", name, "trigger", why, "sinceChangeMs", gap.Milliseconds())
 			if i.OnReassert != nil && why != "start" {
 				i.OnReassert(name, gap)
 			}
@@ -386,7 +386,7 @@ func (i *Installer) interval() time.Duration {
 	return 10 * time.Second
 }
 
-// Cleanup removes the srv6-nat entry from every conflist in confDir and then
+// Cleanup removes the berth entry from every conflist in confDir and then
 // the plugin binary from binDir, unless a configuration still references it
 // (native mode: the CNI's own configuration must be changed first).
 func Cleanup(confDir, binDir string, out io.Writer) error {
@@ -420,7 +420,7 @@ func Cleanup(confDir, binDir string, out io.Writer) error {
 				errs = append(errs, err)
 				continue
 			}
-			fmt.Fprintf(out, "removed the srv6-nat plugin from %s\n", p)
+			fmt.Fprintf(out, "removed the berth plugin from %s\n", p)
 		}
 		if bytes.Contains(nd, []byte(`"`+PluginType+`"`)) {
 			referenced = true

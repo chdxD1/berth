@@ -18,8 +18,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	egressv1 "github.com/srv6-nat/srv6-nat/api/v1alpha1"
-	"github.com/srv6-nat/srv6-nat/internal/alloc"
+	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
+	"github.com/chdxD1/berth/internal/alloc"
 )
 
 // mreg registers the reconciler's metrics in a fresh registry and offers
@@ -141,47 +141,47 @@ func (m *mreg) egressSeries(name string, extra ...prometheus.Collector) int {
 func TestMetricsFirstClaim(t *testing.T) {
 	e := newEnv(t, append(baseObjs(), pod("p1", "n1", "10.244.1.5", web))...)
 	m := metricsOf(t, e)
-	m.absent("srv6nat_node_blocks") // nothing synced yet
+	m.absent("berth_node_blocks") // nothing synced yet
 	e.sync()
 
-	m.want("srv6nat_block_claims_total", 0, "egress", "web", "family", "IPv6", "result", "claimed") // the pod has no IPv6 address
-	m.want("srv6nat_node_blocks", 0, "egress", "web", "family", "IPv6", "state", "active")
+	m.want("berth_block_claims_total", 0, "egress", "web", "family", "IPv6", "result", "claimed") // the pod has no IPv6 address
+	m.want("berth_node_blocks", 0, "egress", "web", "family", "IPv6", "state", "active")
 	for _, f := range []string{"IPv4"} {
-		m.want("srv6nat_block_claims_total", 1, "egress", "web", "family", f, "result", "claimed")
-		m.want("srv6nat_block_claims_total", 0, "egress", "web", "family", f, "result", "collision")
-		m.want("srv6nat_block_claims_total", 0, "egress", "web", "family", f, "result", "exhausted")
-		m.want("srv6nat_block_claims_total", 0, "egress", "web", "family", f, "result", "error")
-		m.want("srv6nat_node_blocks", 1, "egress", "web", "family", f, "state", "active")
-		m.want("srv6nat_node_blocks", 0, "egress", "web", "family", f, "state", "draining")
-		m.want("srv6nat_node_port_capacity", 512, "egress", "web", "family", f)
-		m.want("srv6nat_node_ports_in_use", 0, "egress", "web", "family", f)
-		m.want("srv6nat_node_port_utilization_ratio", 0, "egress", "web", "family", f)
-		m.want("srv6nat_block_releases_total", 0, "egress", "web", "family", f)
+		m.want("berth_block_claims_total", 1, "egress", "web", "family", f, "result", "claimed")
+		m.want("berth_block_claims_total", 0, "egress", "web", "family", f, "result", "collision")
+		m.want("berth_block_claims_total", 0, "egress", "web", "family", f, "result", "exhausted")
+		m.want("berth_block_claims_total", 0, "egress", "web", "family", f, "result", "error")
+		m.want("berth_node_blocks", 1, "egress", "web", "family", f, "state", "active")
+		m.want("berth_node_blocks", 0, "egress", "web", "family", f, "state", "draining")
+		m.want("berth_node_port_capacity", 512, "egress", "web", "family", f)
+		m.want("berth_node_ports_in_use", 0, "egress", "web", "family", f)
+		m.want("berth_node_port_utilization_ratio", 0, "egress", "web", "family", f)
+		m.want("berth_block_releases_total", 0, "egress", "web", "family", f)
 	}
-	m.want("srv6nat_node_selected_pods", 1, "egress", "web", "family", "IPv4")
-	m.want("srv6nat_node_selected_pods", 0, "egress", "web", "family", "IPv6")
+	m.want("berth_node_selected_pods", 1, "egress", "web", "family", "IPv4")
+	m.want("berth_node_selected_pods", 0, "egress", "web", "family", "IPv6")
 	start := firstCandidate("n1", 512)
 	sl := fmtInt(start)
-	m.want("srv6nat_node_block_capacity_ports", 512, "egress", "web", "family", "IPv4", "block", sl)
-	m.want("srv6nat_node_block_ports_in_use", 0, "egress", "web", "family", "IPv4", "block", sl)
-	m.want("srv6nat_node_grow_threshold_ratio", 0.7)
-	m.want("srv6nat_node_shrink_threshold_ratio", 0.3)
-	m.want("srv6nat_node_is_gateway", 0, "egress", "web")
-	m.want("srv6nat_conntrack_usage_errors_total", 0, "egress", "web", "family", "IPv4")
-	m.want("srv6nat_gateway_remote_blocks", 0, "egress", "web", "family", "IPv4")
+	m.want("berth_node_block_capacity_ports", 512, "egress", "web", "family", "IPv4", "block", sl)
+	m.want("berth_node_block_ports_in_use", 0, "egress", "web", "family", "IPv4", "block", sl)
+	m.want("berth_node_grow_threshold_ratio", 0.7)
+	m.want("berth_node_shrink_threshold_ratio", 0.3)
+	m.want("berth_node_is_gateway", 0, "egress", "web")
+	m.want("berth_conntrack_usage_errors_total", 0, "egress", "web", "family", "IPv4")
+	m.want("berth_gateway_remote_blocks", 0, "egress", "web", "family", "IPv4")
 	// the first sync owned no block when it sampled; the second one samples
-	m.absent("srv6nat_conntrack_usage_last_success_timestamp_seconds", "egress", "web", "family", "IPv4")
+	m.absent("berth_conntrack_usage_last_success_timestamp_seconds", "egress", "web", "family", "IPv4")
 	e.clk = e.clk.Add(10 * time.Second)
 	e.sync()
-	m.want("srv6nat_conntrack_usage_last_success_timestamp_seconds", float64(e.clk.Unix()), "egress", "web", "family", "IPv4")
-	m.want("srv6nat_dataplane_apply_last_success_timestamp_seconds", float64(t0.Unix()))
+	m.want("berth_conntrack_usage_last_success_timestamp_seconds", float64(e.clk.Unix()), "egress", "web", "family", "IPv4")
+	m.want("berth_dataplane_apply_last_success_timestamp_seconds", float64(t0.Unix()))
 	if got := testutil.CollectAndCount(e.r.M.applyDuration); got != 1 {
 		t.Fatalf("apply duration histogram: %d", got)
 	}
-	if h := m.series("srv6nat_dataplane_apply_duration_seconds"); len(h) != 1 || h[0].Histogram.GetSampleCount() != 1 { // the second sync changed nothing: no apply
+	if h := m.series("berth_dataplane_apply_duration_seconds"); len(h) != 1 || h[0].Histogram.GetSampleCount() != 1 { // the second sync changed nothing: no apply
 		t.Fatalf("apply duration observations: %v", h)
 	}
-	m.want("srv6nat_dataplane_apply_errors_total", 0)
+	m.want("berth_dataplane_apply_errors_total", 0)
 }
 
 func fmtInt(i int) string {
@@ -208,9 +208,9 @@ func TestMetricsCollisionCounted(t *testing.T) {
 	}
 	m := metricsOf(t, e)
 	e.sync()
-	m.want("srv6nat_block_claims_total", 1, "egress", "web", "family", "IPv4", "result", "collision")
-	m.want("srv6nat_block_claims_total", 1, "egress", "web", "family", "IPv4", "result", "claimed")
-	m.want("srv6nat_block_claims_total", 0, "egress", "web", "family", "IPv6", "result", "collision")
+	m.want("berth_block_claims_total", 1, "egress", "web", "family", "IPv4", "result", "collision")
+	m.want("berth_block_claims_total", 1, "egress", "web", "family", "IPv4", "result", "claimed")
+	m.want("berth_block_claims_total", 0, "egress", "web", "family", "IPv6", "result", "collision")
 }
 
 func TestMetricsExhaustedAndCreateError(t *testing.T) {
@@ -227,11 +227,11 @@ func TestMetricsExhaustedAndCreateError(t *testing.T) {
 	e := newEnv(t, objs...)
 	m := metricsOf(t, e)
 	e.sync()
-	m.want("srv6nat_block_claims_total", 1, "egress", "web", "family", "IPv4", "result", "exhausted")
-	m.want("srv6nat_node_blocks", 0, "egress", "web", "family", "IPv4", "state", "active")
-	m.want("srv6nat_node_port_capacity", 0, "egress", "web", "family", "IPv4")
-	m.absent("srv6nat_node_port_utilization_ratio", "egress", "web") // no active block: no ratio, "zero active blocks" alert uses blocks+pods
-	m.want("srv6nat_node_selected_pods", 1, "egress", "web", "family", "IPv4")
+	m.want("berth_block_claims_total", 1, "egress", "web", "family", "IPv4", "result", "exhausted")
+	m.want("berth_node_blocks", 0, "egress", "web", "family", "IPv4", "state", "active")
+	m.want("berth_node_port_capacity", 0, "egress", "web", "family", "IPv4")
+	m.absent("berth_node_port_utilization_ratio", "egress", "web") // no active block: no ratio, "zero active blocks" alert uses blocks+pods
+	m.want("berth_node_selected_pods", 1, "egress", "web", "family", "IPv4")
 
 	// an API error on Create
 	e2 := newEnv(t, append(baseObjs(), pod("p1", "n1", "10.244.1.5", web))...)
@@ -242,8 +242,8 @@ func TestMetricsExhaustedAndCreateError(t *testing.T) {
 	if _, err := e2.r.Reconcile(context.Background(), reconcile.Request{}); err == nil {
 		t.Fatal("want the create error")
 	}
-	m2.want("srv6nat_block_claims_total", 1, "egress", "web", "family", "IPv4", "result", "error")
-	m2.want("srv6nat_block_claims_total", 0, "egress", "web", "family", "IPv4", "result", "claimed")
+	m2.want("berth_block_claims_total", 1, "egress", "web", "family", "IPv4", "result", "error")
+	m2.want("berth_block_claims_total", 0, "egress", "web", "family", "IPv4", "result", "claimed")
 }
 
 func TestMetricsGrowthDrainRelease(t *testing.T) {
@@ -262,50 +262,50 @@ func TestMetricsGrowthDrainRelease(t *testing.T) {
 	// below the grow threshold: only the in-use gauges move
 	e.dp.SetUsage(ip("172.18.0.200"), r1, 300)
 	e.sync()
-	m.want("srv6nat_node_ports_in_use", 300, v4...)
-	m.want("srv6nat_node_port_utilization_ratio", 300.0/512, v4...)
-	m.want("srv6nat_node_block_ports_in_use", 300, "egress", "web", "family", "IPv4", "block", fmtInt(s1))
-	m.want("srv6nat_block_claims_total", 1, append(v4, "result", "claimed")...)
+	m.want("berth_node_ports_in_use", 300, v4...)
+	m.want("berth_node_port_utilization_ratio", 300.0/512, v4...)
+	m.want("berth_node_block_ports_in_use", 300, "egress", "web", "family", "IPv4", "block", fmtInt(s1))
+	m.want("berth_block_claims_total", 1, append(v4, "result", "claimed")...)
 
 	// at the threshold: a second block (capacity doubles, ratio falls)
 	e.dp.SetUsage(ip("172.18.0.200"), r1, 400)
 	e.sync()
-	m.want("srv6nat_block_claims_total", 2, append(v4, "result", "claimed")...)
-	m.want("srv6nat_node_blocks", 2, append(v4, "state", "active")...)
-	m.want("srv6nat_node_port_capacity", 1024, v4...)
-	m.want("srv6nat_node_ports_in_use", 400, v4...)
-	if got := len(m.series("srv6nat_node_block_capacity_ports", v4...)); got != 2 {
+	m.want("berth_block_claims_total", 2, append(v4, "result", "claimed")...)
+	m.want("berth_node_blocks", 2, append(v4, "state", "active")...)
+	m.want("berth_node_port_capacity", 1024, v4...)
+	m.want("berth_node_ports_in_use", 400, v4...)
+	if got := len(m.series("berth_node_block_capacity_ports", v4...)); got != 2 {
 		t.Fatalf("per-block series: %d, want 2", got)
 	}
 
 	// load drops: the least used block (the new one) drains
 	e.dp.SetUsage(ip("172.18.0.200"), r1, 20)
 	e.sync()
-	m.want("srv6nat_block_drains_total", 1, v4...)
-	m.want("srv6nat_node_blocks", 1, append(v4, "state", "active")...)
-	m.want("srv6nat_node_blocks", 1, append(v4, "state", "draining")...)
-	m.want("srv6nat_node_port_capacity", 512, v4...)
-	if got := len(m.series("srv6nat_node_block_capacity_ports", v4...)); got != 2 {
+	m.want("berth_block_drains_total", 1, v4...)
+	m.want("berth_node_blocks", 1, append(v4, "state", "active")...)
+	m.want("berth_node_blocks", 1, append(v4, "state", "draining")...)
+	m.want("berth_node_port_capacity", 512, v4...)
+	if got := len(m.series("berth_node_block_capacity_ports", v4...)); got != 2 {
 		t.Fatalf("a draining block keeps its per-block series: %d", got)
 	}
 
 	// load returns while a block drains: it is made active again, no new claim
 	e.dp.SetUsage(ip("172.18.0.200"), r1, 400)
 	e.sync()
-	m.want("srv6nat_block_undrains_total", 1, v4...)
-	m.want("srv6nat_block_claims_total", 2, append(v4, "result", "claimed")...)
-	m.want("srv6nat_node_blocks", 2, append(v4, "state", "active")...)
-	m.want("srv6nat_node_blocks", 0, append(v4, "state", "draining")...)
+	m.want("berth_block_undrains_total", 1, v4...)
+	m.want("berth_block_claims_total", 2, append(v4, "result", "claimed")...)
+	m.want("berth_node_blocks", 2, append(v4, "state", "active")...)
+	m.want("berth_node_blocks", 0, append(v4, "state", "draining")...)
 
 	// drain again, wait out the grace period: released
 	e.dp.SetUsage(ip("172.18.0.200"), r1, 20)
 	e.sync()
-	m.want("srv6nat_block_drains_total", 2, v4...)
+	m.want("berth_block_drains_total", 2, v4...)
 	e.clk = e.clk.Add(2 * time.Minute)
 	e.sync()
-	m.want("srv6nat_block_releases_total", 1, v4...)
-	m.want("srv6nat_node_blocks", 0, append(v4, "state", "draining")...)
-	if got := len(m.series("srv6nat_node_block_capacity_ports", v4...)); got != 1 {
+	m.want("berth_block_releases_total", 1, v4...)
+	m.want("berth_node_blocks", 0, append(v4, "state", "draining")...)
+	if got := len(m.series("berth_node_block_capacity_ports", v4...)); got != 1 {
 		t.Fatalf("released block must lose its series: %d", got)
 	}
 }
@@ -318,34 +318,34 @@ func TestMetricsUsageErrorAndApplyError(t *testing.T) {
 	e.sync()
 	v4 := []string{"egress", "web", "family", "IPv4"}
 	okAt := float64(e.clk.Unix())
-	m.want("srv6nat_conntrack_usage_last_success_timestamp_seconds", okAt, v4...)
+	m.want("berth_conntrack_usage_last_success_timestamp_seconds", okAt, v4...)
 
 	e.dp.UsageErr = errors.New("conntrack: not found")
 	e.clk = e.clk.Add(10 * time.Second)
 	e.sync()
-	m.want("srv6nat_conntrack_usage_errors_total", 1, v4...)
-	m.want("srv6nat_conntrack_usage_last_success_timestamp_seconds", okAt, v4...) // stale: the alert fires on its age
-	m.absent("srv6nat_node_ports_in_use", v4...)                                  // unknown is not zero
-	m.absent("srv6nat_node_port_utilization_ratio", v4...)
-	m.absent("srv6nat_node_block_ports_in_use", v4...)
-	m.want("srv6nat_node_port_capacity", 512, v4...) // still known
+	m.want("berth_conntrack_usage_errors_total", 1, v4...)
+	m.want("berth_conntrack_usage_last_success_timestamp_seconds", okAt, v4...) // stale: the alert fires on its age
+	m.absent("berth_node_ports_in_use", v4...)                                  // unknown is not zero
+	m.absent("berth_node_port_utilization_ratio", v4...)
+	m.absent("berth_node_block_ports_in_use", v4...)
+	m.want("berth_node_port_capacity", 512, v4...) // still known
 
 	e.dp.UsageErr = nil
 	e.dp.ApplyErr = errors.New("nft failed")
 	e.clk = e.clk.Add(10 * time.Second)
-	lastOK, _ := m.val("srv6nat_dataplane_apply_last_success_timestamp_seconds")
+	lastOK, _ := m.val("berth_dataplane_apply_last_success_timestamp_seconds")
 	e.dp.SetUsage(ip("172.18.0.200"), ar(uint16(firstCandidate("n1", 512)), uint16(firstCandidate("n1", 512)+511)), 5)
 	e.clk = e.clk.Add(2 * time.Minute) // force the resync apply
 	if _, err := e.r.Reconcile(context.Background(), reconcile.Request{}); err == nil {
 		t.Fatal("want the apply error")
 	}
-	m.want("srv6nat_dataplane_apply_errors_total", 1)
-	if v, _ := m.val("srv6nat_dataplane_apply_last_success_timestamp_seconds"); v != lastOK {
+	m.want("berth_dataplane_apply_errors_total", 1)
+	if v, _ := m.val("berth_dataplane_apply_last_success_timestamp_seconds"); v != lastOK {
 		t.Fatalf("a failed apply must not move the success timestamp: %v -> %v", lastOK, v)
 	}
 	// the state gauges were still published (they describe the API objects)
-	m.want("srv6nat_node_ports_in_use", 5, v4...)
-	if h := m.series("srv6nat_dataplane_apply_duration_seconds"); h[0].Histogram.GetSampleCount() < 2 {
+	m.want("berth_node_ports_in_use", 5, v4...)
+	if h := m.series("berth_dataplane_apply_duration_seconds"); h[0].Histogram.GetSampleCount() < 2 {
 		t.Fatal("a failed apply is observed too")
 	}
 }
@@ -365,14 +365,14 @@ func TestMetricsGatewayAndRemote(t *testing.T) {
 	m := metricsOf(t, e)
 	e.el.leader["web"] = true
 	e.sync()
-	m.want("srv6nat_node_is_gateway", 1, "egress", "web")
-	m.want("srv6nat_gateway_remote_blocks", 2, "egress", "web", "family", "IPv4")
-	m.want("srv6nat_gateway_remote_nodes", 1, "egress", "web", "family", "IPv4")
-	m.want("srv6nat_gateway_remote_blocks", 0, "egress", "web", "family", "IPv6")
+	m.want("berth_node_is_gateway", 1, "egress", "web")
+	m.want("berth_gateway_remote_blocks", 2, "egress", "web", "family", "IPv4")
+	m.want("berth_gateway_remote_nodes", 1, "egress", "web", "family", "IPv4")
+	m.want("berth_gateway_remote_blocks", 0, "egress", "web", "family", "IPv6")
 	e.el.leader["web"] = false
 	e.sync()
-	m.want("srv6nat_node_is_gateway", 0, "egress", "web")
-	m.want("srv6nat_gateway_remote_blocks", 0, "egress", "web", "family", "IPv4")
+	m.want("berth_node_is_gateway", 0, "egress", "web")
+	m.want("berth_gateway_remote_blocks", 0, "egress", "web", "family", "IPv4")
 }
 
 func TestMetricsEgressDeletedRemovesSeries(t *testing.T) {
@@ -413,8 +413,8 @@ func TestMetricsEgressDeletedRemovesSeries(t *testing.T) {
 		t.Fatalf("%d series of the deleted egress left", n)
 	}
 	// the node-level series stay
-	m.want("srv6nat_node_grow_threshold_ratio", 0.7)
-	m.want("srv6nat_dataplane_apply_errors_total", 0)
+	m.want("berth_node_grow_threshold_ratio", 0.7)
+	m.want("berth_dataplane_apply_errors_total", 0)
 }
 
 func TestMetricsFamilyRemovedRemovesSeries(t *testing.T) {
@@ -423,7 +423,7 @@ func TestMetricsFamilyRemovedRemovesSeries(t *testing.T) {
 	e := newEnv(t, append(baseObjs(), p)...)
 	m := metricsOf(t, e)
 	e.sync()
-	m.want("srv6nat_node_blocks", 1, "egress", "web", "family", "IPv6", "state", "active")
+	m.want("berth_node_blocks", 1, "egress", "web", "family", "IPv6", "state", "active")
 	var eg egressv1.EgressNAT
 	_ = e.c.Get(context.Background(), client.ObjectKey{Name: "web"}, &eg)
 	eg.Spec.EgressIPs = []string{"172.18.0.200"}
@@ -431,9 +431,9 @@ func TestMetricsFamilyRemovedRemovesSeries(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.sync()
-	m.absent("srv6nat_node_blocks", "egress", "web", "family", "IPv6")
-	m.absent("srv6nat_block_claims_total", "egress", "web", "family", "IPv6")
-	m.want("srv6nat_node_blocks", 1, "egress", "web", "family", "IPv4", "state", "active")
+	m.absent("berth_node_blocks", "egress", "web", "family", "IPv6")
+	m.absent("berth_block_claims_total", "egress", "web", "family", "IPv6")
+	m.want("berth_node_blocks", 1, "egress", "web", "family", "IPv4", "state", "active")
 }
 
 func TestMetricsGatewayTransitions(t *testing.T) {
@@ -453,24 +453,24 @@ func TestMetricsGatewayTransitions(t *testing.T) {
 	if !a.IsLeader("web") {
 		t.Fatal("not leader")
 	}
-	m.want("srv6nat_gateway_transitions_total", 1, "egress", "web", "event", "acquired")
+	m.want("berth_gateway_transitions_total", 1, "egress", "web", "event", "acquired")
 
 	// renewals fail with an API error: counted; once the deadline passed the
 	// loss is noticed by the next step
 	c.fail.Store(true)
 	clk = clk.Add(4 * time.Second)
 	a.step(ctx, "web")
-	m.want("srv6nat_gateway_lease_renew_failures_total", 1, "egress", "web")
-	m.want("srv6nat_gateway_transitions_total", 0, "egress", "web", "event", "lost")
+	m.want("berth_gateway_lease_renew_failures_total", 1, "egress", "web")
+	m.want("berth_gateway_transitions_total", 0, "egress", "web", "event", "lost")
 	clk = clk.Add(8 * time.Second)
 	a.step(ctx, "web")
-	m.want("srv6nat_gateway_lease_renew_failures_total", 2, "egress", "web")
-	m.want("srv6nat_gateway_transitions_total", 1, "egress", "web", "event", "lost")
+	m.want("berth_gateway_lease_renew_failures_total", 2, "egress", "web")
+	m.want("berth_gateway_transitions_total", 1, "egress", "web", "event", "lost")
 
 	// the API is back: the lease is still ours, acquired again
 	c.fail.Store(false)
 	a.step(ctx, "web")
-	m.want("srv6nat_gateway_transitions_total", 2, "egress", "web", "event", "acquired")
+	m.want("berth_gateway_transitions_total", 2, "egress", "web", "event", "acquired")
 
 	// no longer a candidate: series removed
 	a.Sync(ctx, nil)

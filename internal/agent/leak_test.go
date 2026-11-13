@@ -14,9 +14,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	egressv1 "github.com/srv6-nat/srv6-nat/api/v1alpha1"
-	"github.com/srv6-nat/srv6-nat/internal/cni"
-	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
+	"github.com/chdxD1/berth/internal/cni"
+	"github.com/chdxD1/berth/internal/dataplane"
 )
 
 var web = map[string]string{"app": "web"}

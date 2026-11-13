@@ -1,36 +1,36 @@
-# Alert rules of srv6-nat. Not part of the default kustomization (needs the
+# Alert rules of berth. Not part of the default kustomization (needs the
 # prometheus-operator CRDs); the groups below are identical to the rule file in
 # docs/monitoring.md ("promtool check rules" / "promtool test rules" are run on
 # them by hack/e2e, group metrics).
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
-  name: srv6-nat
-  namespace: srv6-nat-system
+  name: berth
+  namespace: berth-system
   labels:
-    app.kubernetes.io/name: srv6-nat
+    app.kubernetes.io/name: berth
 spec:
   groups:
-    - name: srv6nat.allocation
+    - name: berth.allocation
       rules:
-        - alert: SRv6NatEgressRangeNearlyExhausted
-          expr: max by (egress, family) (srv6nat_egress_allocation_ratio) > 0.9
+        - alert: BerthEgressRangeNearlyExhausted
+          expr: max by (egress, family) (berth_egress_allocation_ratio) > 0.9
           for: 10m
           labels:
             severity: warning
           annotations:
             summary: "Port range of egress {{ $labels.egress }} ({{ $labels.family }}) is {{ $value | humanizePercentage }} allocated"
             description: "Nodes will fail to claim blocks soon. Widen spec.portRange, shrink spec.blockSize or add an egress IP."
-        - alert: SRv6NatNodeUtilizationHighNoGrowth
+        - alert: BerthNodeUtilizationHighNoGrowth
           expr: |
             (
-              srv6nat_node_port_utilization_ratio
-                >= on (instance) group_left () srv6nat_node_grow_threshold_ratio
+              berth_node_port_utilization_ratio
+                >= on (instance) group_left () berth_node_grow_threshold_ratio
             )
             and on (instance, egress, family)
             (
-              sum by (instance, egress, family) (increase(srv6nat_block_claims_total{result="claimed"}[10m]))
-              + sum by (instance, egress, family) (increase(srv6nat_block_undrains_total[10m]))
+              sum by (instance, egress, family) (increase(berth_block_claims_total{result="claimed"}[10m]))
+              + sum by (instance, egress, family) (increase(berth_block_undrains_total[10m]))
               == 0
             )
           for: 10m
@@ -38,112 +38,112 @@ spec:
             severity: warning
           annotations:
             summary: "{{ $labels.instance }}: {{ $labels.egress }} ({{ $labels.family }}) is above the grow threshold but got no further block"
-            description: "Utilization is {{ $value | humanizePercentage }}. Look at srv6nat_block_claims_total{result=~\"exhausted|error|collision\"}: the range may be exhausted."
-        - alert: SRv6NatSelectedPodsWithoutBlock
+            description: "Utilization is {{ $value | humanizePercentage }}. Look at berth_block_claims_total{result=~\"exhausted|error|collision\"}: the range may be exhausted."
+        - alert: BerthSelectedPodsWithoutBlock
           expr: |
-            srv6nat_node_selected_pods > 0
+            berth_node_selected_pods > 0
             and on (instance, egress, family)
-            srv6nat_node_blocks{state="active"} == 0
+            berth_node_blocks{state="active"} == 0
           for: 2m
           labels:
             severity: critical
           annotations:
             summary: "{{ $labels.instance }}: pods selected by {{ $labels.egress }} ({{ $labels.family }}) but no active port block"
             description: "Their traffic follows the egress' onUnavailable policy (Drop, Hold or Allow without NAT)."
-    - name: srv6nat.leak-protection
+    - name: berth.leak-protection
       rules:
-        - alert: SRv6NatLeakGuardDropping
-          expr: sum by (instance, egress, family) (increase(srv6nat_guard_packets_total{action="drop"}[10m])) > 0
+        - alert: BerthLeakGuardDropping
+          expr: sum by (instance, egress, family) (increase(berth_guard_packets_total{action="drop"}[10m])) > 0
           for: 2m
           labels:
             severity: warning
           annotations:
             summary: "{{ $labels.instance }}: leak guard drops packets of {{ $labels.egress }} ({{ $labels.family }})"
             description: "Packets of selected pods were dropped instead of leaving un-NATed (no active block, or flows that cannot be SNATed)."
-        - alert: SRv6NatHoldTimeouts
-          expr: sum by (instance, egress, family) (increase(srv6nat_hold_packets_total{result=~"timeout|overflow"}[10m])) > 0
+        - alert: BerthHoldTimeouts
+          expr: sum by (instance, egress, family) (increase(berth_hold_packets_total{result=~"timeout|overflow"}[10m])) > 0
           for: 1m
           labels:
             severity: warning
           annotations:
             summary: "{{ $labels.instance }}: held packets of {{ $labels.egress }} ({{ $labels.family }}) were dropped (timeout or queue overflow)"
             description: "No block arrived within --hold-timeout, or more than --hold-max packets waited."
-    - name: srv6nat.agent
+    - name: berth.agent
       rules:
-        - alert: SRv6NatUsageSamplingFailing
-          expr: sum by (instance, egress, family) (increase(srv6nat_conntrack_usage_errors_total[10m])) >= 3
+        - alert: BerthUsageSamplingFailing
+          expr: sum by (instance, egress, family) (increase(berth_conntrack_usage_errors_total[10m])) >= 3
           labels:
             severity: warning
           annotations:
             summary: "{{ $labels.instance }}: conntrack usage cannot be sampled for {{ $labels.egress }} ({{ $labels.family }})"
             description: "Blocks are neither grown beyond the first one nor drained or released while this lasts."
-        - alert: SRv6NatUsageSampleStale
-          expr: time() - srv6nat_conntrack_usage_last_success_timestamp_seconds > 300
+        - alert: BerthUsageSampleStale
+          expr: time() - berth_conntrack_usage_last_success_timestamp_seconds > 300
           for: 5m
           labels:
             severity: warning
           annotations:
             summary: "{{ $labels.instance }}: no successful usage sample of {{ $labels.egress }} ({{ $labels.family }}) for {{ $value | humanizeDuration }}"
-        - alert: SRv6NatDataplaneApplyFailing
-          expr: increase(srv6nat_dataplane_apply_errors_total[10m]) >= 3
+        - alert: BerthDataplaneApplyFailing
+          expr: increase(berth_dataplane_apply_errors_total[10m]) >= 3
           labels:
             severity: critical
           annotations:
             summary: "{{ $labels.instance }}: the dataplane cannot be applied"
             description: "nftables/route programming fails; new blocks, pods and gateway changes are not in effect on this node."
-        - alert: SRv6NatDataplaneApplyStale
-          expr: time() - srv6nat_dataplane_apply_last_success_timestamp_seconds > 300
+        - alert: BerthDataplaneApplyStale
+          expr: time() - berth_dataplane_apply_last_success_timestamp_seconds > 300
           for: 5m
           labels:
             severity: critical
           annotations:
             summary: "{{ $labels.instance }}: no successful dataplane apply for {{ $value | humanizeDuration }}"
             description: "The agent applies at least every --resync-period (60s by default); it is down, stuck or failing."
-    - name: srv6nat.gateway
+    - name: berth.gateway
       rules:
-        - alert: SRv6NatNoGatewayElected
+        - alert: BerthNoGatewayElected
           expr: |
-            max by (egress) (srv6nat_egress_gateway_elected) == 0
+            max by (egress) (berth_egress_gateway_elected) == 0
             or
-            sum by (egress) (srv6nat_node_is_gateway) == 0
+            sum by (egress) (berth_node_is_gateway) == 0
           for: 5m
           labels:
             severity: critical
           annotations:
             summary: "Egress {{ $labels.egress }} has no gateway"
             description: "Return traffic of the egress IPs is not steered to the owning nodes: connections break. Check gatewayNodeSelector and the node labels."
-        - alert: SRv6NatMultipleGateways
-          expr: sum by (egress) (srv6nat_node_is_gateway) > 1
+        - alert: BerthMultipleGateways
+          expr: sum by (egress) (berth_node_is_gateway) > 1
           for: 2m
           labels:
             severity: critical
           annotations:
             summary: "Egress {{ $labels.egress }} has {{ $value }} gateways"
-        - alert: SRv6NatGatewayFlapping
-          expr: sum by (egress) (increase(srv6nat_gateway_transitions_total{event="acquired"}[30m])) > 3
+        - alert: BerthGatewayFlapping
+          expr: sum by (egress) (increase(berth_gateway_transitions_total{event="acquired"}[30m])) > 3
           labels:
             severity: warning
           annotations:
             summary: "The gateway of egress {{ $labels.egress }} changed hands {{ $value | printf \"%.0f\" }} times in 30 minutes"
-            description: "Every change interrupts established flows that cross the gateway. Check srv6nat_gateway_lease_renew_failures_total and the API server latency."
-        - alert: SRv6NatGatewayLeaseRenewFailing
-          expr: sum by (instance, egress) (increase(srv6nat_gateway_lease_renew_failures_total[10m])) >= 3
+            description: "Every change interrupts established flows that cross the gateway. Check berth_gateway_lease_renew_failures_total and the API server latency."
+        - alert: BerthGatewayLeaseRenewFailing
+          expr: sum by (instance, egress) (increase(berth_gateway_lease_renew_failures_total[10m])) >= 3
           labels:
             severity: warning
           annotations:
             summary: "{{ $labels.instance }}: gateway lease of {{ $labels.egress }} cannot be renewed"
-    - name: srv6nat.cni
+    - name: berth.cni
       rules:
-        - alert: SRv6NatCNIAddFailing
-          expr: sum by (instance) (increase(srv6nat_cni_requests_total{command="ADD",result="error"}[10m])) > 0
+        - alert: BerthCNIAddFailing
+          expr: sum by (instance) (increase(berth_cni_requests_total{command="ADD",result="error"}[10m])) > 0
           for: 1m
           labels:
             severity: critical
           annotations:
             summary: "{{ $labels.instance }}: CNI ADD requests fail"
             description: "With failurePolicy Fail the pods of selected egresses do not start."
-        - alert: SRv6NatCNIAddTimeouts
-          expr: sum by (instance) (increase(srv6nat_cni_requests_total{command="ADD",result="timeout"}[10m])) > 0
+        - alert: BerthCNIAddTimeouts
+          expr: sum by (instance) (increase(berth_cni_requests_total{command="ADD",result="timeout"}[10m])) > 0
           for: 1m
           labels:
             severity: critical

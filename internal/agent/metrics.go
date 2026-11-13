@@ -13,38 +13,38 @@ import (
 // Metrics of the leak protection (served on --metrics-bind-address).
 var (
 	guardPackets = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "srv6nat_guard_packets_total",
+		Name: "berth_guard_packets_total",
 		Help: "Packets of selected pods the leak guard dropped or queued, per egress and family (action drop|hold), from the nft counters.",
 	}, []string{"egress", "family", "action"})
 	holdPackets = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "srv6nat_hold_packets_total",
+		Name: "berth_hold_packets_total",
 		Help: "Held packets by outcome: released (accepted after the egress got a block), passed (not ours any more), dropped (policy changed to Drop), timeout, overflow.",
 	}, []string{"egress", "family", "result"})
 	holdLatency = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Name:    "srv6nat_hold_release_seconds",
+		Name:    "berth_hold_release_seconds",
 		Help:    "Time a held packet waited until it was released.",
 		Buckets: []float64{.01, .025, .05, .1, .25, .5, 1, 2, 5},
 	})
 	cniRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "srv6nat_cni_requests_total",
+		Name: "berth_cni_requests_total",
 		Help: "CNI plugin requests handled by the agent, by command and result (ok, error, timeout: the dataplane did not cover the pod in time).",
 	}, []string{"command", "result"})
 	cniAddWait = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Name:    "srv6nat_cni_add_seconds",
+		Name:    "berth_cni_add_seconds",
 		Help:    "Time a CNI ADD of a selected pod waited for the dataplane.",
 		Buckets: []float64{.05, .1, .25, .5, 1, 2, 5, 10},
 	})
 	conntrackFlushed = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "srv6nat_conntrack_flushes_total",
+		Name: "berth_conntrack_flushes_total",
 		Help: "conntrack deletions for pod addresses: leaked (flows that left un-NATed before the pod's rules existed), deleted (flows of a deleted pod NATed to an egress IP).",
 	}, []string{"reason"})
 	chainReasserts = prometheus.NewCounter(prometheus.CounterOpts{
-		Name: "srv6nat_cni_chain_reasserts_total",
-		Help: "Times the srv6-nat entry had to be written into the active CNI conflist again after another component rewrote it (auto mode).",
+		Name: "berth_cni_chain_reasserts_total",
+		Help: "Times the berth entry had to be written into the active CNI conflist again after another component rewrote it (auto mode).",
 	})
 	chainGap = prometheus.NewHistogram(prometheus.HistogramOpts{
-		Name:    "srv6nat_cni_chain_gap_seconds",
-		Help:    "Time between a rewrite of the active CNI conflist without the srv6-nat entry and the re-assert (pods created in this window are not gated).",
+		Name:    "berth_cni_chain_gap_seconds",
+		Help:    "Time between a rewrite of the active CNI conflist without the berth entry and the re-assert (pods created in this window are not gated).",
 		Buckets: []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 5, 10},
 	})
 )
@@ -63,13 +63,13 @@ func init() {
 	}
 }
 
-// Block states of the srv6nat_node_blocks metric.
+// Block states of the berth_node_blocks metric.
 const (
 	stateActive   = "active"
 	stateDraining = "draining"
 )
 
-// Results of srv6nat_block_claims_total.
+// Results of berth_block_claims_total.
 const (
 	claimResultClaimed   = "claimed"
 	claimResultCollision = "collision"
@@ -77,7 +77,7 @@ const (
 	claimResultError     = "error"
 )
 
-// Events of srv6nat_gateway_transitions_total.
+// Events of berth_gateway_transitions_total.
 const (
 	gwAcquired = "acquired"
 	gwLost     = "lost"
@@ -111,19 +111,19 @@ func newNodeMetrics() *nodeMetrics {
 		return prometheus.NewCounterVec(prometheus.CounterOpts{Name: name, Help: help}, labels)
 	}
 	return &nodeMetrics{
-		claims:        cv("srv6nat_block_claims_total", "Port block claim attempts of this node by result: claimed, collision (a candidate block was taken by another node: the next candidate is tried), exhausted (no free block left in the range), error (API error).", []string{"egress", "family", "result"}),
-		releases:      cv("srv6nat_block_releases_total", "Port blocks this node released (deleted) after they drained.", fam),
-		drains:        cv("srv6nat_block_drains_total", "Times this node started draining one of its active blocks.", fam),
-		undrains:      cv("srv6nat_block_undrains_total", "Times this node made a draining block active again instead of claiming a new one.", fam),
-		usageErrors:   cv("srv6nat_conntrack_usage_errors_total", "Failed conntrack usage samples of the owned blocks (while failing, nothing is drained or released and at most the first block is claimed).", fam),
-		gwTransitions: cv("srv6nat_gateway_transitions_total", "Times this node acquired or lost the gateway role of an egress.", []string{"egress", "event"}),
-		leaseFailures: cv("srv6nat_gateway_lease_renew_failures_total", "Gateway lease acquire/renew attempts that failed with an API error (not: lost a race).", []string{"egress"}),
+		claims:        cv("berth_block_claims_total", "Port block claim attempts of this node by result: claimed, collision (a candidate block was taken by another node: the next candidate is tried), exhausted (no free block left in the range), error (API error).", []string{"egress", "family", "result"}),
+		releases:      cv("berth_block_releases_total", "Port blocks this node released (deleted) after they drained.", fam),
+		drains:        cv("berth_block_drains_total", "Times this node started draining one of its active blocks.", fam),
+		undrains:      cv("berth_block_undrains_total", "Times this node made a draining block active again instead of claiming a new one.", fam),
+		usageErrors:   cv("berth_conntrack_usage_errors_total", "Failed conntrack usage samples of the owned blocks (while failing, nothing is drained or released and at most the first block is claimed).", fam),
+		gwTransitions: cv("berth_gateway_transitions_total", "Times this node acquired or lost the gateway role of an egress.", []string{"egress", "event"}),
+		leaseFailures: cv("berth_gateway_lease_renew_failures_total", "Gateway lease acquire/renew attempts that failed with an API error (not: lost a race).", []string{"egress"}),
 		applyDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Name: "srv6nat_dataplane_apply_duration_seconds", Help: "Duration of a dataplane apply (nftables, routes, rules, devices), successful or not.",
+			Name: "berth_dataplane_apply_duration_seconds", Help: "Duration of a dataplane apply (nftables, routes, rules, devices), successful or not.",
 			Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
 		}),
-		applyErrors: prometheus.NewCounter(prometheus.CounterOpts{Name: "srv6nat_dataplane_apply_errors_total", Help: "Failed dataplane applies."}),
-		applyLastOK: prometheus.NewGauge(prometheus.GaugeOpts{Name: "srv6nat_dataplane_apply_last_success_timestamp_seconds", Help: "Unix time of the last successful dataplane apply (at least every --resync-period)."}),
+		applyErrors: prometheus.NewCounter(prometheus.CounterOpts{Name: "berth_dataplane_apply_errors_total", Help: "Failed dataplane applies."}),
+		applyLastOK: prometheus.NewGauge(prometheus.GaugeOpts{Name: "berth_dataplane_apply_last_success_timestamp_seconds", Help: "Unix time of the last successful dataplane apply (at least every --resync-period)."}),
 	}
 }
 
@@ -198,7 +198,7 @@ func (m *nodeMetrics) forgetEgress(egress string) {
 }
 
 var (
-	fq = func(n string) string { return "srv6nat_" + n }
+	fq = func(n string) string { return "berth_" + n }
 	dn = func(n, help string, labels ...string) *prometheus.Desc {
 		return prometheus.NewDesc(fq(n), help, labels, nil)
 	}

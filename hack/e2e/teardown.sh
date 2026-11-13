@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tear down the e2e environment: kind cluster "srv6nat", the world container
+# Tear down the e2e environment: kind cluster "berth", the world container
 # and the generated kubeconfig. Images are kept.
 set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"

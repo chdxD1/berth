@@ -17,7 +17,7 @@ Files:
 `GW_MODE=seg6` and `GW_MODE=seg6red`, but only with a kube-proxy workaround, and those modes fail
 the IPv4 bulk extra (see the gateway section).
 
-What each check does: a client pod on `srv6nat-worker` or `srv6nat-worker2` talks to the world
+What each check does: a client pod on `berth-worker` or `berth-worker2` talks to the world
 container (172.18.250.10 / fc00:f853:ccd:e793::250:10) over TCP, UDP or SCTP, v4 or v6, using
 socat. The world-side socat server replies with `$SOCAT_PEERADDR $SOCAT_PEERPORT`, which is the
 source it saw. For ICMP, the check runs `ping` and a tcpdump on world records the src address and
@@ -35,15 +35,15 @@ Other evidence:
 
 Sample output (ip6tnl mode, worker1 owns 1024-1535 and 4096-4607):
 ```
-PASS  srv6nat-worker   v4 tcp   world saw 172.18.200.1 port/id 1087   SRv6 rx pkts +5
-PASS  srv6nat-worker   v4 udp   world saw 172.18.200.1 port/id 4398   SRv6 rx pkts +1
-PASS  srv6nat-worker   v4 sctp  world saw 172.18.200.1 port/id 1260   SRv6 rx pkts +6
-PASS  srv6nat-worker   v4 icmp  world saw 172.18.200.1 port/id 4529   SRv6 rx pkts +1
-PASS  srv6nat-worker   v6 tcp   world saw fc00:f853:ccd:e793::c8:1 port/id 1381   SRv6 rx pkts +5
+PASS  berth-worker   v4 tcp   world saw 172.18.200.1 port/id 1087   SRv6 rx pkts +5
+PASS  berth-worker   v4 udp   world saw 172.18.200.1 port/id 4398   SRv6 rx pkts +1
+PASS  berth-worker   v4 sctp  world saw 172.18.200.1 port/id 1260   SRv6 rx pkts +6
+PASS  berth-worker   v4 icmp  world saw 172.18.200.1 port/id 4529   SRv6 rx pkts +1
+PASS  berth-worker   v6 tcp   world saw fc00:f853:ccd:e793::c8:1 port/id 1381   SRv6 rx pkts +5
 ...
-PASS  srv6nat-worker2  v6 icmp  world saw fc00:f853:ccd:e793::c8:1 port/id 1947   SRv6 rx pkts +1
-EXTRA PASS srv6nat-worker v4 icmp-error: port-unreachable steered back (ECONNREFUSED in pod)
-EXTRA PASS srv6nat-worker v4 bulk: 300000 bytes
+PASS  berth-worker2  v6 icmp  world saw fc00:f853:ccd:e793::c8:1 port/id 1947   SRv6 rx pkts +1
+EXTRA PASS berth-worker v4 icmp-error: port-unreachable steered back (ECONNREFUSED in pod)
+EXTRA PASS berth-worker v4 bulk: 300000 bytes
 ...
 RESULT: 16 PASS / 0 FAIL
 ```
@@ -67,11 +67,11 @@ Extras, not part of the 16, per worker and family:
 | pod / svc CIDRs | 10.244.0.0/16, fd00:10:244::/56 / 10.96.0.0/16, fd00:10:96::/112 |
 | SIDs | fd5e:6e61:74:**i**::1/128 (i = 1 worker, 2 worker2). Not a local address on any node |
 | fwmark / table | node i → mark 0x100+i, table 100+i (0x101/101, 0x102/102) |
-| VRF on source nodes | `srv6nat-vrf`, table 4600 |
+| VRF on source nodes | `berth-vrf`, table 4600 |
 
 ## Final commands per role
 
-### Source node (`srv6nat-worker`, i=1, blocks 1024-1535 + 4096-4607)
+### Source node (`berth-worker`, i=1, blocks 1024-1535 + 4096-4607)
 
 ```sh
 # sysctls (all per-netns)
@@ -79,15 +79,15 @@ sysctl -w net.vrf.strict_mode=1                       # End.DT4/DT46 vrftable re
 sysctl -w net.ipv6.conf.all.seg6_enabled=1 net.ipv6.conf.eth0.seg6_enabled=1   # set defensively, see "unknowns"
 
 # decap: End.DT46 into a VRF, then leak back to the main table
-ip link add srv6nat-vrf type vrf table 4600 && ip link set srv6nat-vrf up
-ip -4 addr add 127.0.0.1/8 dev srv6nat-vrf            # needed for IPv4 rp_filter, see gotchas
-sysctl -w net.ipv4.conf.srv6nat-vrf.rp_filter=2
-ip -6 route add fd5e:6e61:74:1::1/128 encap seg6local action End.DT46 vrftable 4600 dev srv6nat-vrf
-ip -4 rule add pref 900 iif srv6nat-vrf lookup main   # before the l3mdev rule (pref 1000)
-ip -6 rule add pref 900 iif srv6nat-vrf lookup main
+ip link add berth-vrf type vrf table 4600 && ip link set berth-vrf up
+ip -4 addr add 127.0.0.1/8 dev berth-vrf            # needed for IPv4 rp_filter, see gotchas
+sysctl -w net.ipv4.conf.berth-vrf.rp_filter=2
+ip -6 route add fd5e:6e61:74:1::1/128 encap seg6local action End.DT46 vrftable 4600 dev berth-vrf
+ip -4 rule add pref 900 iif berth-vrf lookup main   # before the l3mdev rule (pref 1000)
+ip -6 rule add pref 900 iif berth-vrf lookup main
 ```
 ```
-table inet srv6nat {
+table inet berth {
   set egress_pods4 { type ipv4_addr; elements = { 10.244.1.2 } }
   set egress_pods6 { type ipv6_addr; elements = { fd00:10:244:1::2 } }
   set no_nat4 { type ipv4_addr; flags interval; elements = { 10.244.0.0/16, 10.96.0.0/16, 172.18.0.2, 172.18.0.3, 172.18.0.4 } }
@@ -107,13 +107,13 @@ A node with a single block gets the snat statement inline, for example
 `... meta l4proto { tcp, udp, sctp, icmp } snat ip to 172.18.200.1:1536-2047`.
 The `rx_debug` chain / `sid_rx` counter in spike.sh only provides observability.
 
-### Gateway (`srv6nat-control-plane`)
+### Gateway (`berth-control-plane`)
 
 ```sh
 # attract the EIP on the L2 without owning it
-ip link add srv6nat-eip type dummy && ip link set srv6nat-eip up
-ip -4 route add 172.18.200.1/32 dev srv6nat-eip                # REQUIRED for proxy ARP (route must leave via another dev)
-ip -6 route add fc00:f853:ccd:e793::c8:1/128 dev srv6nat-eip    # not needed for proxy NDP; sinks unsteered packets
+ip link add berth-eip type dummy && ip link set berth-eip up
+ip -4 route add 172.18.200.1/32 dev berth-eip                # REQUIRED for proxy ARP (route must leave via another dev)
+ip -6 route add fc00:f853:ccd:e793::c8:1/128 dev berth-eip    # not needed for proxy NDP; sinks unsteered packets
 ip -4 neigh add proxy 172.18.200.1 dev eth0
 sysctl -w net.ipv6.conf.eth0.proxy_ndp=1
 ip -6 neigh add proxy fc00:f853:ccd:e793::c8:1 dev eth0
@@ -121,19 +121,19 @@ sysctl -w net.ipv4.neigh.eth0.proxy_delay=0 net.ipv6.neigh.eth0.proxy_delay=0   
 sysctl -w net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.eth0.send_redirects=0 # precaution, not shown to be needed
 
 # encap device: collect_md ip6tnl, IPv4-in-IPv6 and IPv6-in-IPv6
-ip link add srv6nat-tnl type ip6tnl mode any external
-ip link set srv6nat-tnl mtu 1460 up
+ip link add berth-tnl type ip6tnl mode any external
+ip link set berth-tnl mtu 1460 up
 
 # per source node i (SID_i, node IPv6 NH_i)
 ip -6 route add fd5e:6e61:74:1::1/128 via fc00:f853:ccd:e793::2 dev eth0
-ip -4 route add default encap ip6 dst fd5e:6e61:74:1::1 hoplimit 64 dev srv6nat-tnl table 101
-ip -6 route add default encap ip6 dst fd5e:6e61:74:1::1 hoplimit 64 dev srv6nat-tnl table 101
+ip -4 route add default encap ip6 dst fd5e:6e61:74:1::1 hoplimit 64 dev berth-tnl table 101
+ip -6 route add default encap ip6 dst fd5e:6e61:74:1::1 hoplimit 64 dev berth-tnl table 101
 ip -4 rule add pref 100 fwmark 0x101 lookup 101
 ip -6 rule add pref 100 fwmark 0x101 lookup 101
 # (same with ::2 / fd5e:6e61:74:2::1 / 0x102 / 102 for worker2)
 ```
 ```
-table inet srv6nat {
+table inet berth {
   map blk_l4   { typeof th dport : meta mark; flags interval; elements = { 1024-1535 : 0x101, 4096-4607 : 0x101, 1536-2047 : 0x102 } }
   map blk_echo { typeof icmp id  : meta mark; flags interval; elements = { 1024-1535 : 0x101, 4096-4607 : 0x101, 1536-2047 : 0x102 } }
   chain steer {
@@ -218,9 +218,9 @@ nft accept a port range. No iptables fallback was needed.
 - The seg6 outer route lookup carries the skb mark, so in seg6 modes the SID /128 route must also be in table T or it loops back into the default encap. ip6tnl mode doesn't need this (tunnel fwmark 0), but spike.sh adds it anyway.
 
 ### 5. Decap on the source node: End.DT46 vrftable + VRF (VERIFIED, chosen)
-- `seg6local action End.DT46 vrftable 4600 dev srv6nat-vrf` handles both families with one SID.
-- After decap the VRF receive path runs PREROUTING with `iif srv6nat-vrf`. nft trace showed the inner packet entering prerouting with `iif "srv6nat-vrf"` and conntrack de-NATing it (dst 172.18.200.1 id 1500 became 10.244.1.2 id 18681) **without** `nf_hooks_lwtunnel`. That sysctl stayed 0 everywhere. It is a global static key that can't be turned off again, so it's good not to need it.
-- The rule `iif srv6nat-vrf lookup main` (pref 900, before l3mdev 1000) then routes the de-NATed packet to the pod's /32 veth route in main.
+- `seg6local action End.DT46 vrftable 4600 dev berth-vrf` handles both families with one SID.
+- After decap the VRF receive path runs PREROUTING with `iif berth-vrf`. nft trace showed the inner packet entering prerouting with `iif "berth-vrf"` and conntrack de-NATing it (dst 172.18.200.1 id 1500 became 10.244.1.2 id 18681) **without** `nf_hooks_lwtunnel`. That sysctl stayed 0 everywhere. It is a global static key that can't be turned off again, so it's good not to need it.
+- The rule `iif berth-vrf lookup main` (pref 900, before l3mdev 1000) then routes the de-NATed packet to the pod's /32 veth route in main.
 - IPv6 worked right away. IPv4 needed a fix (see gotchas: rp_filter on an address-less VRF).
 - Alternatives:
   - `End.DT6 table 254` (legacy, no VRF): **fails** without nf_hooks_lwtunnel. The inner packet never hits PREROUTING (counter stayed 0), so there is no de-NAT and no reply (verified for v6).
@@ -267,8 +267,8 @@ ip6 daddr EIP6 icmpv6 type { ... } @th,112,8 58 @th,384,8 128 meta mark set @th,
 8. `icmp id map` needs a `typeof icmp id` map. See unknown 4.
 9. IPv6 `snat to numgen map { k : addr . range }` is an nft userspace register bug (ENODATA). See unknown 2.
 10. **seg6 input encap vs kube-proxy INVALID drop** and the IPv4 PMTU black hole. See unknown 4. This is why the default is the ip6tnl gateway.
-11. **IPv4 after End.DT46 into the VRF was dropped silently.** `ip route get <pod> from <world> iif srv6nat-vrf` returned EINVAL. `trace-cmd -p function_graph -g ip_route_input_slow` showed `__fib_validate_source` failing: a VRF device with **no IPv4 address** takes the `no_addr → last_resort → e_rpf` path whenever effective rp_filter != 0. Effective rp_filter is max(conf.all, conf.dev), and kind sets all=1. Two fixes, both verified:
-    - `conf.all.rp_filter=0` plus `conf.srv6nat-vrf.rp_filter=0`. This changes the node-wide `all` value.
+11. **IPv4 after End.DT46 into the VRF was dropped silently.** `ip route get <pod> from <world> iif berth-vrf` returned EINVAL. `trace-cmd -p function_graph -g ip_route_input_slow` showed `__fib_validate_source` failing: a VRF device with **no IPv4 address** takes the `no_addr → last_resort → e_rpf` path whenever effective rp_filter != 0. Effective rp_filter is max(conf.all, conf.dev), and kind sets all=1. Two fixes, both verified:
+    - `conf.all.rp_filter=0` plus `conf.berth-vrf.rp_filter=0`. This changes the node-wide `all` value.
     - Give the VRF an IPv4 address (`127.0.0.1/8`, the usual VRF idiom) and set `rp_filter=2` on it. Chosen, because it leaves `all` alone.
 12. socat SCTP client with `echo hi | socat ...` gets no answer. On stdin EOF socat does `shutdown(SHUT_WR)`, and since SCTP has no half-close that ends the association. Keep stdin open (`(echo hi; sleep 2) | socat ...`).
 13. In the seg6-mode experiments the ACCEPT hole I added by hand (`0x100/0xf00`) didn't match the script's delete pattern (`0x100/0xff00`). That briefly made "seg6 works without a hole" look true. It doesn't.
@@ -280,7 +280,7 @@ ip6 daddr EIP6 icmpv6 type { ... } @th,112,8 58 @th,384,8 128 meta mark set @th,
 - Source node:
   - `net.vrf.strict_mode=1`. This is per-netns, and it means no two VRFs may share a table, which could clash with other VRF users.
   - `net.ipv6.conf.{all,eth0}.seg6_enabled=1` (set defensively).
-  - `net.ipv4.conf.srv6nat-vrf.rp_filter=2` plus an IPv4 address on the VRF.
+  - `net.ipv4.conf.berth-vrf.rp_filter=2` plus an IPv4 address on the VRF.
   - Forwarding on (kind default).
 - Gateway:
   - `net.ipv6.conf.eth0.proxy_ndp=1`.

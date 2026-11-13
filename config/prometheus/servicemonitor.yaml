@@ -7,16 +7,16 @@
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: srv6-nat
-  namespace: srv6-nat-system
+  name: berth
+  namespace: berth-system
   labels:
-    app.kubernetes.io/name: srv6-nat
+    app.kubernetes.io/name: berth
 spec:
   namespaceSelector:
-    matchNames: [srv6-nat-system]
+    matchNames: [berth-system]
   selector:
     matchLabels:
-      srv6nat.io/metrics: "true"
+      berth.dev/metrics: "true"
   endpoints:
     - port: metrics
       path: /metrics

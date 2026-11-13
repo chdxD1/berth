@@ -1,5 +1,5 @@
-// Package cniplugin implements the srv6-nat CNI chain plugin (binary
-// cmd/srv6-nat-cni, installed as "srv6-nat" in the CNI bin directory). It is
+// Package cniplugin implements the berth CNI chain plugin (binary
+// cmd/berth-cni, installed as "berth" in the CNI bin directory). It is
 // placed after the main CNI in a conflist. On ADD it hands the pod's identity
 // and addresses (from prevResult) to the node agent over a unix socket and
 // waits until the agent has installed the nft rules that decide the pod's
@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/srv6-nat/srv6-nat/internal/cni/wire"
+	"github.com/chdxD1/berth/internal/cni/wire"
 )
 
 // SupportedVersions are the CNI spec versions this plugin implements.
@@ -136,7 +136,7 @@ func (p *Plugin) Run(env Env, stdin []byte) int {
 	}
 	if !supported(conf.CNIVersion) {
 		return p.fail(conf.CNIVersion, codeIncompatibleVersion, "incompatible CNI version",
-			fmt.Sprintf("srv6-nat supports %s, got %q", strings.Join(SupportedVersions, ", "), conf.CNIVersion))
+			fmt.Sprintf("berth supports %s, got %q", strings.Join(SupportedVersions, ", "), conf.CNIVersion))
 	}
 	timeout, err := conf.timeout()
 	if err != nil || timeout <= 0 {
@@ -160,7 +160,7 @@ func (p *Plugin) Run(env Env, stdin []byte) int {
 	switch env.Command {
 	case "ADD":
 		if len(conf.PrevResult) == 0 {
-			return p.fail(conf.CNIVersion, codeInvalidConfig, "srv6-nat must be chained after the main CNI plugin (no prevResult)", "")
+			return p.fail(conf.CNIVersion, codeInvalidConfig, "berth must be chained after the main CNI plugin (no prevResult)", "")
 		}
 		ips, err := prevIPs(conf.PrevResult)
 		if err != nil {
@@ -174,7 +174,7 @@ func (p *Plugin) Run(env Env, stdin []byte) int {
 		}
 		if _, err := p.call(socket, timeout, req); err != nil {
 			if policy == FailurePolicyIgnore && transient(err) {
-				p.logf("ADD %s/%s: %v (failurePolicy Ignore: continuing without srv6-nat)", req.Namespace, req.Name, err)
+				p.logf("ADD %s/%s: %v (failurePolicy Ignore: continuing without berth)", req.Namespace, req.Name, err)
 				return p.passThrough(conf)
 			}
 			return p.callFailed(conf.CNIVersion, err)
@@ -281,14 +281,14 @@ func (p *Plugin) fail(version string, code int, msg, details string) int {
 	if version == "" {
 		version = SupportedVersions[len(SupportedVersions)-1]
 	}
-	b, _ := json.Marshal(cniError{CNIVersion: version, Code: code, Msg: "srv6-nat: " + msg, Details: details})
+	b, _ := json.Marshal(cniError{CNIVersion: version, Code: code, Msg: "berth: " + msg, Details: details})
 	_, _ = p.Stdout.Write(b)
 	return 1
 }
 
 func (p *Plugin) logf(format string, args ...any) {
 	if p.Stderr != nil {
-		fmt.Fprintf(p.Stderr, "srv6-nat: "+format+"\n", args...)
+		fmt.Fprintf(p.Stderr, "berth: "+format+"\n", args...)
 	}
 }
 
@@ -314,7 +314,7 @@ func (p *Plugin) call(socket string, timeout time.Duration, req wire.Request) (w
 	c := &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return p.Dial(ctx, socket) },
 	}}
-	hr, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://srv6-nat"+wire.Path, bytes.NewReader(body))
+	hr, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://berth"+wire.Path, bytes.NewReader(body))
 	hr.Header.Set("Content-Type", "application/json")
 	resp, err := c.Do(hr)
 	if err != nil {

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/srv6-nat/srv6-nat/internal/cni/wire"
+	"github.com/chdxD1/berth/internal/cni/wire"
 )
 
 const prev = `{"cniVersion":"1.0.0","interfaces":[{"name":"eth0","sandbox":"/var/run/netns/x"}],"ips":[{"address":"10.244.1.5/24","gateway":"10.244.1.1","interface":0},{"address":"fd00:10:244:1::5/64","interface":0}],"dns":{}}`
@@ -51,7 +51,7 @@ func newFakeAgent(t *testing.T) *fakeAgent {
 }
 
 func conf(sock string, extra string) []byte {
-	return []byte(`{"cniVersion":"1.0.0","name":"kindnet","type":"srv6-nat","socket":"` + sock + `"` + extra + `,"prevResult":` + prev + `}`)
+	return []byte(`{"cniVersion":"1.0.0","name":"kindnet","type":"berth","socket":"` + sock + `"` + extra + `,"prevResult":` + prev + `}`)
 }
 
 func run(env Env, stdin []byte) (int, string, string) {
@@ -124,7 +124,7 @@ func TestAddRefusedIsNotTransient(t *testing.T) {
 
 func TestAddWithoutPrevResultOrK8sArgs(t *testing.T) {
 	a := newFakeAgent(t)
-	rc, out, _ := run(addEnv(), []byte(`{"cniVersion":"1.0.0","name":"n","type":"srv6-nat","socket":"`+a.sock+`"}`))
+	rc, out, _ := run(addEnv(), []byte(`{"cniVersion":"1.0.0","name":"n","type":"berth","socket":"`+a.sock+`"}`))
 	if rc != 1 || !strings.Contains(out, "chained") {
 		t.Fatalf("no prevResult: %d %s", rc, out)
 	}
@@ -166,11 +166,11 @@ func TestVersionAndIncompatible(t *testing.T) {
 	if rc, out, _ := run(Env{Command: "VERSION"}, nil); rc != 0 || !strings.Contains(out, `"cniVersion":"1.1.0"`) {
 		t.Fatalf("VERSION without stdin: %s", out)
 	}
-	rc, out, _ = run(addEnv(), []byte(`{"cniVersion":"0.2.0","name":"n","type":"srv6-nat","prevResult":{}}`))
+	rc, out, _ = run(addEnv(), []byte(`{"cniVersion":"0.2.0","name":"n","type":"berth","prevResult":{}}`))
 	if rc != 1 || !strings.Contains(out, `"code":1,`) {
 		t.Fatalf("0.2.0: %d %s", rc, out)
 	}
-	rc, out, _ = run(addEnv(), []byte(`{"cniVersion":"1.0.0","name":"n","type":"srv6-nat","failurePolicy":"Maybe","prevResult":{}}`))
+	rc, out, _ = run(addEnv(), []byte(`{"cniVersion":"1.0.0","name":"n","type":"berth","failurePolicy":"Maybe","prevResult":{}}`))
 	if rc != 1 || !strings.Contains(out, `"code":7`) {
 		t.Fatalf("bad policy: %d %s", rc, out)
 	}
@@ -189,7 +189,7 @@ func TestPrevResultFormats(t *testing.T) {
 	}
 	// the result is passed through byte for byte in the configured version
 	a := newFakeAgent(t)
-	c := []byte(`{"cniVersion":"0.3.1","name":"k","type":"srv6-nat","socket":"` + a.sock + `","prevResult":{"cniVersion":"0.3.1","ips":[{"version":"4","address":"10.1.0.2/24"}],"routes":[{"dst":"0.0.0.0/0"}]}}`)
+	c := []byte(`{"cniVersion":"0.3.1","name":"k","type":"berth","socket":"` + a.sock + `","prevResult":{"cniVersion":"0.3.1","ips":[{"version":"4","address":"10.1.0.2/24"}],"routes":[{"dst":"0.0.0.0/0"}]}}`)
 	rc, out, _ := run(addEnv(), c)
 	if rc != 0 || out != `{"cniVersion":"0.3.1","ips":[{"version":"4","address":"10.1.0.2/24"}],"routes":[{"dst":"0.0.0.0/0"}]}` {
 		t.Fatalf("%d %s", rc, out)
@@ -208,7 +208,7 @@ func TestCheckGCStatus(t *testing.T) {
 		t.Fatal("CHECK must report a missing registration")
 	}
 	a.status = 200
-	gc := []byte(`{"cniVersion":"1.1.0","name":"k","type":"srv6-nat","socket":"` + a.sock + `","cni.dev/valid-attachments":[{"containerID":"c1","ifname":"eth0"}]}`)
+	gc := []byte(`{"cniVersion":"1.1.0","name":"k","type":"berth","socket":"` + a.sock + `","cni.dev/valid-attachments":[{"containerID":"c1","ifname":"eth0"}]}`)
 	if rc, _, _ := run(Env{Command: "GC"}, gc); rc != 0 {
 		t.Fatal("GC")
 	}
@@ -216,7 +216,7 @@ func TestCheckGCStatus(t *testing.T) {
 	if last.Command != "GC" || len(last.ValidAttachments) != 1 || last.ValidAttachments[0].ContainerID != "c1" {
 		t.Fatalf("GC request %+v", last)
 	}
-	if rc, out, _ := run(Env{Command: "STATUS"}, []byte(`{"cniVersion":"1.1.0","name":"k","type":"srv6-nat","socket":"/nonexistent"}`)); rc != 0 || out != "" {
+	if rc, out, _ := run(Env{Command: "STATUS"}, []byte(`{"cniVersion":"1.1.0","name":"k","type":"berth","socket":"/nonexistent"}`)); rc != 0 || out != "" {
 		t.Fatalf("STATUS %d %s", rc, out)
 	}
 }

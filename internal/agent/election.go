@@ -14,7 +14,7 @@ import (
 )
 
 // LeasePrefix is prepended to the EgressNAT name to form the Lease name.
-const LeasePrefix = "srv6nat-gw-"
+const LeasePrefix = "berth-gw-"
 
 // Elector decides which node is the gateway of each EgressNAT.
 type Elector interface {

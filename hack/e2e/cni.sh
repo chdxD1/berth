@@ -13,7 +13,7 @@
 #   CILIUM_EXTRA="--set a=b ..."      extra arguments for `cilium install` (e.g.
 #                                     "--set sctp.enabled=false" to see Cilium's default SCTP drop)
 # All Cilium modes set sctp.enabled=true: by default Cilium drops SCTP from pods
-# ("CT: Unknown L4 protocol"), with or without srv6-nat.
+# ("CT: Unknown L4 protocol"), with or without berth.
 #
 # Versions are pinned; override with CALICO_VERSION / CILIUM_VERSION.
 
@@ -22,17 +22,17 @@ CILIUM_VERSION=${CILIUM_VERSION:-1.20.4}
 CILIUM_MODE=${CILIUM_MODE:-kubeproxy}
 [ "$CNI" = cilium ] || CILIUM_MODE=
 
-# How the srv6-nat CNI chain plugin is installed (docs/cni-chaining.md):
+# How the berth CNI chain plugin is installed (docs/cni-chaining.md):
 #   auto   the agent appends it to the active conflist (kindnet, Calico operator)
 #   native the CNI's own configuration lists it (Cilium: cni.configMap; Cilium
 #          rewrites any foreign edit of its conflist within ~1 s, so auto
 #          cannot work there)
 if [ "$CNI" = cilium ]; then CHAIN=${CHAIN:-native}; else CHAIN=${CHAIN:-auto}; fi
-CILIUM_CNI_CM=srv6nat-cni-chain
-# Cilium's conflist (as Cilium 1.20 writes it by default) with or without srv6-nat
+CILIUM_CNI_CM=berth-cni-chain
+# Cilium's conflist (as Cilium 1.20 writes it by default) with or without berth
 cilium_cni_conf() { # with|without
   local extra=""
-  [ "$1" = with ] && extra=',{"type":"srv6-nat","socket":"/run/srv6-nat/cni.sock","timeout":"10s","failurePolicy":"Fail"}'
+  [ "$1" = with ] && extra=',{"type":"berth","socket":"/run/berth/cni.sock","timeout":"10s","failurePolicy":"Fail"}'
   printf '{"cniVersion":"1.0.0","name":"cilium","plugins":[{"type":"cilium-cni","enable-debug":false,"log-file":"/var/run/cilium/cilium-cni.log"}%s]}' "$extra"
 }
 # native chaining, after the agents are up: Cilium's conflist gets the entry
@@ -43,7 +43,7 @@ cni_native_enable() {
   kc -n kube-system rollout restart ds/cilium >/dev/null && kc -n kube-system rollout status ds/cilium --timeout=300s >/dev/null || die "cilium restart failed"
   for n in $(kc get nodes -o name); do
     n=${n#node/}
-    wait_until 120 'chain_entry_ok "$n"' || die "native chaining: $n's conflist has no srv6-nat entry"
+    wait_until 120 'chain_entry_ok "$n"' || die "native chaining: $n's conflist has no berth entry"
   done
 }
 cilium_cni_cm_apply() { # with|without
@@ -126,8 +126,8 @@ install_cilium() {
   )
   if [ "$CHAIN" = native ]; then
     # Cilium writes the conflist from this ConfigMap itself and keeps it. It
-    # starts WITHOUT the srv6-nat entry: the entry is added only after the
-    # srv6-nat agents run and have installed the plugin binary
+    # starts WITHOUT the berth entry: the entry is added only after the
+    # berth agents run and have installed the plugin binary
     # (cni_native_enable), otherwise every pod start fails until then (seen:
     # Cilium endpoint regeneration errors, `cilium status --wait` timing out).
     cilium_cni_cm_apply without

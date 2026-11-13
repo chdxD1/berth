@@ -9,7 +9,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	egressv1 "github.com/srv6-nat/srv6-nat/api/v1alpha1"
+	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
 )
 
 func gather(t *testing.T, reg *prometheus.Registry) map[string]float64 {
@@ -67,24 +67,24 @@ func TestMetricsAllocationAndGC(t *testing.T) {
 	}
 	run(t, r)
 	got := gather(t, reg)
-	wantSeries(t, got, "srv6nat_egress_blocks_allocated|egress=web|family=IPv4", 3)
-	wantSeries(t, got, "srv6nat_egress_blocks_allocated|egress=web|family=IPv6", 1)
-	wantSeries(t, got, "srv6nat_egress_blocks_total|egress=web|family=IPv4", 126)
-	wantSeries(t, got, "srv6nat_egress_allocation_ratio|egress=web|family=IPv4", 3.0/126)
-	wantSeries(t, got, "srv6nat_egress_nodes_with_blocks|egress=web|family=IPv4", 2)
-	wantSeries(t, got, "srv6nat_egress_nodes_with_blocks|egress=web|family=IPv6", 1)
-	wantSeries(t, got, "srv6nat_egress_valid|egress=web", 1)
-	wantSeries(t, got, "srv6nat_egress_valid|egress=bad", 0)
-	wantSeries(t, got, "srv6nat_egress_gateway_elected|egress=web", 1)
-	wantSeries(t, got, "srv6nat_egress_gateway_elected|egress=bad", 0)
-	wantSeries(t, got, "srv6nat_egress_destination_overlap|egress=web", 0)
-	if _, ok := got["srv6nat_egress_blocks_total|egress=bad|family=IPv4"]; ok {
+	wantSeries(t, got, "berth_egress_blocks_allocated|egress=web|family=IPv4", 3)
+	wantSeries(t, got, "berth_egress_blocks_allocated|egress=web|family=IPv6", 1)
+	wantSeries(t, got, "berth_egress_blocks_total|egress=web|family=IPv4", 126)
+	wantSeries(t, got, "berth_egress_allocation_ratio|egress=web|family=IPv4", 3.0/126)
+	wantSeries(t, got, "berth_egress_nodes_with_blocks|egress=web|family=IPv4", 2)
+	wantSeries(t, got, "berth_egress_nodes_with_blocks|egress=web|family=IPv6", 1)
+	wantSeries(t, got, "berth_egress_valid|egress=web", 1)
+	wantSeries(t, got, "berth_egress_valid|egress=bad", 0)
+	wantSeries(t, got, "berth_egress_gateway_elected|egress=web", 1)
+	wantSeries(t, got, "berth_egress_gateway_elected|egress=bad", 0)
+	wantSeries(t, got, "berth_egress_destination_overlap|egress=web", 0)
+	if _, ok := got["berth_egress_blocks_total|egress=bad|family=IPv4"]; ok {
 		t.Fatal("an invalid egress has no capacity series")
 	}
-	wantSeries(t, got, "srv6nat_controller_portblock_gc_total|reason=egress_deleted", 1)
-	wantSeries(t, got, "srv6nat_controller_portblock_gc_total|reason=node_deleted", 1)
-	wantSeries(t, got, "srv6nat_controller_portblock_gc_total|reason=invalid_block", 1)
-	wantSeries(t, got, "srv6nat_controller_portblock_gc_total|reason=overlap", 0)
+	wantSeries(t, got, "berth_controller_portblock_gc_total|reason=egress_deleted", 1)
+	wantSeries(t, got, "berth_controller_portblock_gc_total|reason=node_deleted", 1)
+	wantSeries(t, got, "berth_controller_portblock_gc_total|reason=invalid_block", 1)
+	wantSeries(t, got, "berth_controller_portblock_gc_total|reason=overlap", 0)
 
 	// EgressNAT deleted: its series go away at the next reconcile
 	var e egressv1.EgressNAT
@@ -100,7 +100,7 @@ func TestMetricsAllocationAndGC(t *testing.T) {
 			t.Fatalf("series of the deleted egress left: %s", k)
 		}
 	}
-	wantSeries(t, gather(t, reg), "srv6nat_egress_valid|egress=bad", 0)
+	wantSeries(t, gather(t, reg), "berth_egress_valid|egress=bad", 0)
 }
 
 func TestMetricsOverlapAndOverlapGC(t *testing.T) {
@@ -115,9 +115,9 @@ func TestMetricsOverlapAndOverlapGC(t *testing.T) {
 	}
 	run(t, r)
 	got := gather(t, reg)
-	wantSeries(t, got, "srv6nat_egress_destination_overlap|egress=a", 1)
-	wantSeries(t, got, "srv6nat_egress_destination_overlap|egress=b", 1)
-	wantSeries(t, got, "srv6nat_controller_portblock_gc_total|reason=overlap", 1)
-	wantSeries(t, got, "srv6nat_egress_blocks_allocated|egress=a|family=IPv4", 1)
-	wantSeries(t, got, "srv6nat_egress_gateway_elected|egress=a", 0)
+	wantSeries(t, got, "berth_egress_destination_overlap|egress=a", 1)
+	wantSeries(t, got, "berth_egress_destination_overlap|egress=b", 1)
+	wantSeries(t, got, "berth_controller_portblock_gc_total|reason=overlap", 1)
+	wantSeries(t, got, "berth_egress_blocks_allocated|egress=a|family=IPv4", 1)
+	wantSeries(t, got, "berth_egress_gateway_elected|egress=a", 0)
 }

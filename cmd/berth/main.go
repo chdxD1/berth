@@ -1,8 +1,8 @@
-// Command srv6-nat is the single binary of the srv6-nat project.
+// Command berth is the single binary of the berth project.
 //
-//	srv6-nat agent      [flags]   per-node agent (DaemonSet, hostNetwork)
-//	srv6-nat controller [flags]   central controller (Deployment)
-//	srv6-nat cleanup    [flags]   remove everything the Linux dataplane created on this host
+//	berth agent      [flags]   per-node agent (DaemonSet, hostNetwork)
+//	berth controller [flags]   central controller (Deployment)
+//	berth cleanup    [flags]   remove everything the Linux dataplane created on this host
 //	                              and the CNI chain entry + plugin binary (see docs/cni-chaining.md)
 package main
 
@@ -22,11 +22,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
-	"github.com/srv6-nat/srv6-nat/internal/agent"
-	"github.com/srv6-nat/srv6-nat/internal/cni/wire"
-	"github.com/srv6-nat/srv6-nat/internal/cnichain"
-	"github.com/srv6-nat/srv6-nat/internal/controller"
-	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+	"github.com/chdxD1/berth/internal/agent"
+	"github.com/chdxD1/berth/internal/cni/wire"
+	"github.com/chdxD1/berth/internal/cnichain"
+	"github.com/chdxD1/berth/internal/controller"
+	"github.com/chdxD1/berth/internal/dataplane"
 )
 
 func main() {
@@ -54,7 +54,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: srv6-nat <agent|controller|cleanup> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: berth <agent|controller|cleanup> [flags]")
 	os.Exit(2)
 }
 
@@ -75,7 +75,7 @@ func runAgent(args []string) error {
 	var holdQueue uint
 	var holdMax int
 	fs.StringVar(&cfg.NodeName, "node-name", os.Getenv("NODE_NAME"), "name of this node (env NODE_NAME)")
-	fs.StringVar(&cfg.Namespace, "namespace", envOr("POD_NAMESPACE", "srv6-nat-system"), "namespace for gateway leases (env POD_NAMESPACE)")
+	fs.StringVar(&cfg.Namespace, "namespace", envOr("POD_NAMESPACE", "berth-system"), "namespace for gateway leases (env POD_NAMESPACE)")
 	fs.StringVar(&sidPrefix, "sid-prefix", cfg.SIDPrefix.String(), "SRv6 SID prefix; SID = prefix bits + low 64 bits of the node IPv6 InternalIP")
 	fs.StringVar(&dpKind, "dataplane", "fake", "dataplane implementation: fake|linux")
 	fs.StringVar(&markMask, "fwmark-mask", fmt.Sprintf("%#x", dataplane.DefaultMarkMask),
@@ -92,10 +92,10 @@ func runAgent(args []string) error {
 	fs.StringVar(&chainMode, "cni-chain", cnichain.ModeOff, "CNI chain plugin installation: off | native (copy the plugin binary only; the CNI's own configuration lists it) | auto (binary + append the plugin to the active conflist and re-assert it)")
 	fs.StringVar(&confDir, "cni-conf-dir", "/host/etc/cni/net.d", "host CNI configuration directory as mounted into the agent")
 	fs.StringVar(&binDir, "cni-bin-dir", "/host/opt/cni/bin", "host CNI binary directory as mounted into the agent")
-	fs.StringVar(&pluginSrc, "cni-plugin-binary", "/usr/local/bin/srv6-nat-cni", "the plugin binary to install")
+	fs.StringVar(&pluginSrc, "cni-plugin-binary", "/usr/local/bin/berth-cni", "the plugin binary to install")
 	fs.StringVar(&socket, "cni-socket", wire.DefaultSocket, "unix socket the CNI plugin talks to (empty disables)")
 	fs.StringVar(&entrySocket, "cni-entry-socket", wire.DefaultSocket, "socket path as seen by the plugin on the host (written into the conflist entry in auto mode)")
-	fs.StringVar(&regDir, "cni-state-dir", "/run/srv6-nat/registrations", "where CNI registrations are persisted (survive agent restarts)")
+	fs.StringVar(&regDir, "cni-state-dir", "/run/berth/registrations", "where CNI registrations are persisted (survive agent restarts)")
 	fs.StringVar(&failPolicy, "cni-failure-policy", "Fail", "failurePolicy written into the conflist entry (auto mode): Fail | Ignore")
 	fs.DurationVar(&pluginTimeout, "cni-timeout", 10*time.Second, "timeout written into the conflist entry (auto mode)")
 	fs.UintVar(&holdQueue, "hold-queue-num", uint(dataplane.DefaultHoldQueue), "nfqueue number for onUnavailable: Hold (0 disables the listener: held packets are dropped)")
@@ -170,7 +170,7 @@ func runController(args []string) error {
 	fs := flag.NewFlagSet("controller", flag.ExitOnError)
 	var metricsAddr, probeAddr string
 	var leaderElect, metricsSecure bool
-	ns := envOr("POD_NAMESPACE", "srv6-nat-system")
+	ns := envOr("POD_NAMESPACE", "berth-system")
 	fs.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint (0 disables)")
 	fs.BoolVar(&metricsSecure, "metrics-secure", false, "serve metrics over HTTPS (self-signed certificate) and require a bearer token that is authorized to GET /metrics (TokenReview + SubjectAccessReview)")
 	fs.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health/readiness probe endpoint")
@@ -190,7 +190,7 @@ func runController(args []string) error {
 		Metrics:                    metricsOptions(metricsAddr, metricsSecure),
 		HealthProbeBindAddress:     probeAddr,
 		LeaderElection:             leaderElect,
-		LeaderElectionID:           "srv6-nat-controller",
+		LeaderElectionID:           "berth-controller",
 		LeaderElectionNamespace:    ns,
 		LeaderElectionResourceLock: "leases",
 	})
@@ -238,7 +238,7 @@ func newDataplane(kind, markMask string, holdQueue uint16) (dataplane.Dataplane,
 }
 
 // runCleanup removes the Linux dataplane state (nft table, routes, rules and
-// proxy entries with the agent's protocol, srv6nat-* devices) from this host,
+// proxy entries with the agent's protocol, berth-* devices) from this host,
 // and the CNI chain entry and plugin binary. It is deliberately not run on
 // agent shutdown: a restarting agent must not interrupt traffic or let pods
 // start ungated.
@@ -247,7 +247,7 @@ func runCleanup(args []string) error {
 	var doDP, doCNI bool
 	var confDir, binDir string
 	fs.BoolVar(&doDP, "dataplane", true, "remove the dataplane (nft table, routes, rules, devices)")
-	fs.BoolVar(&doCNI, "cni", true, "remove the srv6-nat entry from every conflist in --cni-conf-dir and the plugin from --cni-bin-dir")
+	fs.BoolVar(&doCNI, "cni", true, "remove the berth entry from every conflist in --cni-conf-dir and the plugin from --cni-bin-dir")
 	fs.StringVar(&confDir, "cni-conf-dir", "/etc/cni/net.d", "CNI configuration directory (as seen by this process)")
 	fs.StringVar(&binDir, "cni-bin-dir", "/opt/cni/bin", "CNI binary directory (as seen by this process)")
 	zo := zap.Options{Development: false}
@@ -271,6 +271,6 @@ func runCleanup(args []string) error {
 	if err := dp.Cleanup(ctx); err != nil {
 		return err
 	}
-	fmt.Println("srv6-nat dataplane removed (sysctls left as set)")
+	fmt.Println("berth dataplane removed (sysctls left as set)")
 	return nil
 }

@@ -10,9 +10,6 @@
 </p>
 
 > **Status: experimental.** Built and tested on kind only (see [Tested](#tested)). Not production-proven.
->
-> **Naming:** Berth is the project name. The binary, image, CRD group and metric prefix are still called
-> `srv6-nat` / `egress.srv6nat.io` / `srv6nat_`, after the repository.
 
 ## The problem
 
@@ -127,7 +124,7 @@ flowchart LR
 ## Usage
 
 ```yaml
-apiVersion: egress.srv6nat.io/v1alpha1
+apiVersion: egress.berth.dev/v1alpha1
 kind: EgressNAT
 metadata:
   name: web-egress
@@ -169,7 +166,7 @@ kubectl apply -k config
 - **Gateway election.** Nodes matching `gatewayNodeSelector` compete for a Lease per `EgressNAT`. The
   holder answers ARP and neighbour discovery for the egress IPs without owning them, and announces a
   takeover with gratuitous ARP and unsolicited neighbour advertisements.
-- **Data path.** Rules live in one nftables table (`inet srv6nat`), updated in place. The node
+- **Data path.** Rules live in one nftables table (`inet berth`), updated in place. The node
   decapsulates return traffic with an SRv6 `End.DT46` local SID.
 - **On "SRv6".** The gateway currently encapsulates with an `ip6tnl` device rather than a `seg6`
   route, because kube-proxy's invalid-conntrack rule drops packets from the latter. On the wire this is

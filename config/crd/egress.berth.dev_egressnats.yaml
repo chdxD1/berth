@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: egressnats.egress.srv6nat.io
+  name: egressnats.egress.berth.dev
 spec:
-  group: egress.srv6nat.io
+  group: egress.berth.dev
   names:
     kind: EgressNAT
     listKind: EgressNATList

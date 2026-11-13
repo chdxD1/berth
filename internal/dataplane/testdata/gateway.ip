@@ -1,18 +1,18 @@
-link srv6nat-eip dummy table=0 mtu=0 addr=
-link srv6nat-tnl ip6tnl table=0 mtu=1460 addr=
+link berth-eip dummy table=0 mtu=0 addr=
+link berth-tnl ip6tnl table=0 mtu=1460 addr=
 sysctl net/ipv4/conf/all/send_redirects=0
 sysctl net/ipv4/conf/eth0/send_redirects=0
 sysctl net/ipv4/neigh/eth0/proxy_delay=0
 sysctl net/ipv6/conf/eth0/proxy_ndp=1
 sysctl net/ipv6/neigh/eth0/proxy_delay=0
-route -4 172.18.200.1/32 dev srv6nat-eip table 254
-route -6 fc00:f853:ccd:e793::c8:1/128 dev srv6nat-eip table 254
+route -4 172.18.200.1/32 dev berth-eip table 254
+route -6 fc00:f853:ccd:e793::c8:1/128 dev berth-eip table 254
 route -6 fd5e:6e61:74::242:ac12:2/128 via fc00:f853:ccd:e793::2 table 254
-route -4 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev srv6nat-tnl table 21397
-route -6 ::/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev srv6nat-tnl table 21397
+route -4 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev berth-tnl table 21397
+route -6 ::/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev berth-tnl table 21397
 route -6 fd5e:6e61:74::242:ac12:3/128 via fc00:f853:ccd:e793::3 table 254
-route -4 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:3 hoplimit 64 dev srv6nat-tnl table 21460
-route -6 ::/0 encap ip6 dst fd5e:6e61:74::242:ac12:3 hoplimit 64 dev srv6nat-tnl table 21460
+route -4 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:3 hoplimit 64 dev berth-tnl table 21460
+route -6 ::/0 encap ip6 dst fd5e:6e61:74::242:ac12:3 hoplimit 64 dev berth-tnl table 21460
 rule -4 pref 100 fwmark 0x95/0xff lookup 21397
 rule -6 pref 100 fwmark 0x95/0xff lookup 21397
 rule -4 pref 100 fwmark 0xd4/0xff lookup 21460

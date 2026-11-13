@@ -36,13 +36,13 @@ dest_create() {
   [ -n "$dst" ] && extra+="  destinations: $dst"$'\n'
   [ -n "$byp" ] && extra+="  bypassCIDRs: $byp"$'\n'
   kc apply -f - >/dev/null <<EOF || die "EgressNAT $name apply failed"
-apiVersion: egress.srv6nat.io/v1alpha1
+apiVersion: egress.berth.dev/v1alpha1
 kind: EgressNAT
 metadata: {name: $name}
 spec:
   egressIPs: [$e4, $e6]
   podSelector:
-    matchExpressions: [{key: srv6nat-e2e, operator: In, values: $roles}]
+    matchExpressions: [{key: berth-e2e, operator: In, values: $roles}]
   gatewayNodeSelector: {$GW_LABEL: "true"}
   blockSize: $BLOCK_SIZE
   portRange: {min: $pmin, max: $pmax}
@@ -104,7 +104,7 @@ dest_flip() {
 # dest_check <name> <pod> <node> <4|6> <tcp|udp|sctp|icmp> <dst-addr> <egress-name|node>
 # What world sees from a new connection: the EIP of that egress with a port/id
 # inside this node's blocks of it, or (node) the node's own address (not NATed
-# by srv6-nat; the CNI masquerade applies).
+# by berth; the CNI masquerade applies).
 dest_check() {
   local name=$1 pod=$2 n=$3 f=$4 proto=$5 dst=$6 want=$7 out addr port why="" wantaddr blocks=""
   if [ "$want" = node ]; then

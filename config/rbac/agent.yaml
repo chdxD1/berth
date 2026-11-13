@@ -1,13 +1,13 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: srv6-nat-agent
-  namespace: srv6-nat-system
+  name: berth-agent
+  namespace: berth-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: srv6-nat-agent
+  name: berth-agent
 rules:
   - apiGroups: [""]
     resources: [nodes, namespaces, pods]
@@ -15,38 +15,38 @@ rules:
   - apiGroups: ["", events.k8s.io]
     resources: [events]
     verbs: [create, patch, update]
-  - apiGroups: [egress.srv6nat.io]
+  - apiGroups: [egress.berth.dev]
     resources: [egressnats]
     verbs: [get, list, watch]
-  - apiGroups: [egress.srv6nat.io]
+  - apiGroups: [egress.berth.dev]
     resources: [egressnats/status]
     verbs: [get, patch, update]
-  - apiGroups: [egress.srv6nat.io]
+  - apiGroups: [egress.berth.dev]
     resources: [portblocks]
     verbs: [get, list, watch, create, delete]
-  - apiGroups: [egress.srv6nat.io]
+  - apiGroups: [egress.berth.dev]
     resources: [portblocks/status]
     verbs: [get, patch, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: srv6-nat-agent
+  name: berth-agent
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: srv6-nat-agent
+  name: berth-agent
 subjects:
   - kind: ServiceAccount
-    name: srv6-nat-agent
-    namespace: srv6-nat-system
+    name: berth-agent
+    namespace: berth-system
 ---
 # Gateway election leases live in the agent namespace only.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: srv6-nat-agent
-  namespace: srv6-nat-system
+  name: berth-agent
+  namespace: berth-system
 rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
@@ -55,13 +55,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: srv6-nat-agent
-  namespace: srv6-nat-system
+  name: berth-agent
+  namespace: berth-system
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: srv6-nat-agent
+  name: berth-agent
 subjects:
   - kind: ServiceAccount
-    name: srv6-nat-agent
-    namespace: srv6-nat-system
+    name: berth-agent
+    namespace: berth-system

@@ -25,7 +25,7 @@ const (
 	// NFTFamily / NFTTable name the single nftables table the agent owns. It is
 	// replaced atomically on every change.
 	NFTFamily = "inet"
-	NFTTable  = "srv6nat"
+	NFTTable  = "berth"
 
 	// RouteProto is the rtnetlink protocol number stamped on every route, rule
 	// and proxy neighbour entry the agent creates ("S"). Objects with any other
@@ -33,24 +33,24 @@ const (
 	RouteProto = 83
 
 	// LinkPrefix prefixes every network device the agent creates.
-	LinkPrefix = "srv6nat-"
+	LinkPrefix = "berth-"
 	// VRFDev is the VRF used by End.DT46 decapsulation on source nodes.
-	VRFDev = "srv6nat-vrf"
+	VRFDev = "berth-vrf"
 	// VRFTable is the routing table bound to VRFDev. net.vrf.strict_mode=1 is
 	// required, so no other VRF on the node may use this table.
 	VRFTable = 4600
 	// EIPDev is the dummy device the gateway routes egress IPs to (needed for
 	// proxy ARP; also sinks unsteered packets).
-	EIPDev = "srv6nat-eip"
+	EIPDev = "berth-eip"
 	// TunnelDev is the collect_md ip6tnl device the gateway encapsulates with.
-	TunnelDev = "srv6nat-tnl"
+	TunnelDev = "berth-tnl"
 	// TunnelHopLimit is the outer hop limit (a collect_md key with ttl 0 would
 	// produce hop limit 0).
 	TunnelHopLimit = 64
 	// TunnelOverhead is the IPv6 outer header (no SRH, no encap-limit option).
 	TunnelOverhead = 40
 
-	// VRFRulePref is the priority of "iif srv6nat-vrf lookup main" on source
+	// VRFRulePref is the priority of "iif berth-vrf lookup main" on source
 	// nodes; it must sort before the l3mdev rule (1000).
 	VRFRulePref = 900
 	// GatewayRulePref is the priority of the gateway's fwmark rules.
@@ -217,7 +217,7 @@ type Desired struct {
 	Routes  []Route
 	Rules   []Rule
 	Proxies []Proxy
-	NFT     string // definition of table inet srv6nat, applied in place ("" = table must not exist)
+	NFT     string // definition of table inet berth, applied in place ("" = table must not exist)
 	// Counters are the named per-egress counters declared in NFT.
 	Counters []CounterRef
 	// Warnings are non-fatal problems (e.g. an EIP without a connected uplink).
@@ -487,7 +487,7 @@ func l4protos(fam int) string {
 }
 
 // renderNFT renders the definition of the agent's table (one
-// "table inet srv6nat { ... }" block). The Linux dataplane applies it in place
+// "table inet berth { ... }" block). The Linux dataplane applies it in place
 // (see nftUpdateScript): the base chains below exist whenever the table does,
 // so an update never unregisters a netfilter hook (which would make the kernel
 // drop every packet held in an nfqueue). It returns "" when no table is
@@ -736,7 +736,7 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, []CounterRef
 	body.f(1, "}")
 
 	var w nftWriter
-	w.f(0, "# managed by srv6-nat (node %s); updated in place, do not edit", s.NodeName)
+	w.f(0, "# managed by berth (node %s); updated in place, do not edit", s.NodeName)
 	w.f(0, "table %s %s {", NFTFamily, NFTTable)
 	w.b.WriteString(body.b.String())
 	w.f(0, "}")

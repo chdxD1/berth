@@ -7,7 +7,7 @@ resources:
 patches:
   - target:
       kind: DaemonSet
-      name: srv6-nat-agent
+      name: berth-agent
     patch: |-
       - op: replace
         path: /spec/template/spec/containers/0/args

@@ -85,7 +85,7 @@ Why it is placed there:
   behaviour exactly: no guard at all.
 - Counters `drop_v<f>_<egress>` and `hold_v<f>_<egress>` exist per
   egress/family. The agent exports their increase as
-  `srv6nat_guard_packets_total{egress,family,action}` and logs it. It also
+  `berth_guard_packets_total{egress,family,action}` and logs it. It also
   raises a `LeakGuardDrop` Warning event on the EgressNAT, at most once a
   minute per egress/family. `PortsExhausted` is now also limited to once a
   minute per egress/family. Emitted on every sync (5 s), it used up
@@ -112,8 +112,8 @@ no cgo) does the following:
    `--hold-max` (1024) are held (kernel queue length and agent bound); more
    are dropped.
 
-Outcomes are counted in `srv6nat_hold_packets_total{result=released|passed|dropped|timeout|overflow}`,
-and the time to release in `srv6nat_hold_release_seconds`.
+Outcomes are counted in `berth_hold_packets_total{result=released|passed|dropped|timeout|overflow}`,
+and the time to release in `berth_hold_release_seconds`.
 
 **Hook unregistration drops held packets.** On kernel 7.0, every netfilter
 hook unregistration in a network namespace makes the kernel drop all packets
@@ -191,7 +191,7 @@ retried.
 - `Drop` (the default) means a node that cannot get a block (range exhausted,
   API server unreachable at claim time) drops the selected pods' new external
   flows instead of masquerading them. Watch `PortsExhausted` and
-  `LeakGuardDrop` events and `srv6nat_guard_packets_total`.
+  `LeakGuardDrop` events and `berth_guard_packets_total`.
 - `Hold` adds at most `--hold-timeout` latency to the first packets of flows
   that arrive before their block. It needs the agent's nfqueue listener
   (queue `--hold-queue-num`, default 4600; pick another number if something

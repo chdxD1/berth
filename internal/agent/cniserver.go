@@ -17,13 +17,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	egressv1 "github.com/srv6-nat/srv6-nat/api/v1alpha1"
-	"github.com/srv6-nat/srv6-nat/internal/cni"
-	"github.com/srv6-nat/srv6-nat/internal/cni/wire"
-	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
+	"github.com/chdxD1/berth/internal/cni"
+	"github.com/chdxD1/berth/internal/cni/wire"
+	"github.com/chdxD1/berth/internal/dataplane"
 )
 
-// CNIServer answers the srv6-nat CNI plugin on a unix socket. An ADD of a
+// CNIServer answers the berth CNI plugin on a unix socket. An ADD of a
 // selected pod is answered only after the node's dataplane holds the rules
 // that decide the pod's egress traffic (its address is in the egress' pod
 // set: SNAT with an active block, or the onUnavailable guard).
@@ -334,7 +334,7 @@ func (s *CNIServer) del(ctx context.Context, req wire.Request) (wire.Response, e
 func (s *CNIServer) check(ctx context.Context, req wire.Request) (wire.Response, error) {
 	reg, ok := s.Registry.Get(req.ContainerID)
 	if !ok || !reg.Active() {
-		return wire.Response{}, httpErr{http.StatusConflict, "sandbox not registered with the srv6-nat agent"}
+		return wire.Response{}, httpErr{http.StatusConflict, "sandbox not registered with the berth agent"}
 	}
 	nl := reg.NSLabels
 	if l, err := s.nsLabels(ctx, reg.Namespace); err == nil {

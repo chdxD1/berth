@@ -15,7 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	egressv1 "github.com/srv6-nat/srv6-nat/api/v1alpha1"
+	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
 )
 
 func mkEgress(name string, ips ...string) *egressv1.EgressNAT {

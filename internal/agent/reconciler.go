@@ -22,10 +22,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	egressv1 "github.com/srv6-nat/srv6-nat/api/v1alpha1"
-	"github.com/srv6-nat/srv6-nat/internal/alloc"
-	"github.com/srv6-nat/srv6-nat/internal/cni"
-	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
+	"github.com/chdxD1/berth/internal/alloc"
+	"github.com/chdxD1/berth/internal/cni"
+	"github.com/chdxD1/berth/internal/dataplane"
 )
 
 // Config holds the agent settings.
@@ -228,7 +228,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 	if !ok {
 		logger.Info("node has no usable IPv6 InternalIP; cannot participate", "node", node.Name)
-		r.event(&node, corev1.EventTypeWarning, "NoIPv6InternalIP", "node has no IPv6 InternalIP (or the SID prefix is unusable); not participating in srv6-nat")
+		r.event(&node, corev1.EventTypeWarning, "NoIPv6InternalIP", "node has no IPv6 InternalIP (or the SID prefix is unusable); not participating in berth")
 		r.Elector.Sync(ctx, nil)
 		return res, nil
 	}

@@ -1,4 +1,4 @@
-// Package cnichain installs the srv6-nat CNI chain plugin on a node: it copies
+// Package cnichain installs the berth CNI chain plugin on a node: it copies
 // the plugin binary into the CNI bin directory and (auto mode) appends the
 // plugin to the plugins list of the active CNI network configuration,
 // re-asserting it when the CNI rewrites its file. See docs/cni-chaining.md.
@@ -15,11 +15,11 @@ import (
 )
 
 // PluginType is the plugin's "type" (= binary name in the CNI bin dir).
-const PluginType = "srv6-nat"
+const PluginType = "berth"
 
 // ErrNotConflist is returned for a single-plugin .conf file: chaining needs a
 // plugins list, and converting the file would fight the CNI that owns it.
-var ErrNotConflist = errors.New("not a network configuration list (no \"plugins\" array); srv6-nat can only be chained into a .conflist")
+var ErrNotConflist = errors.New("not a network configuration list (no \"plugins\" array); berth can only be chained into a .conflist")
 
 // ActiveFile returns the file a CNI runtime (libcni ConfFiles + sort, as used
 // by containerd and CRI-O) loads from a directory listing: the
@@ -134,7 +134,7 @@ func plugins(o object) ([]json.RawMessage, error) {
 }
 
 // Patch makes entry the last element of the conflist's plugins list (any
-// other srv6-nat entries are removed). changed is false when the file
+// other berth entries are removed). changed is false when the file
 // already is in that state; then out is the input unchanged. Everything
 // else in the file is kept, including the order of keys.
 func Patch(data []byte, entry map[string]any) (out []byte, changed bool, err error) {
@@ -178,7 +178,7 @@ func Patch(data []byte, entry map[string]any) (out []byte, changed bool, err err
 	return out, err == nil, err
 }
 
-// Unpatch removes every srv6-nat entry from the conflist's plugins list.
+// Unpatch removes every berth entry from the conflist's plugins list.
 func Unpatch(data []byte) (out []byte, changed bool, err error) {
 	o, err := parseObject(data)
 	if err != nil {
@@ -201,7 +201,7 @@ func Unpatch(data []byte) (out []byte, changed bool, err error) {
 	return out, err == nil, err
 }
 
-// HasEntry reports whether the conflist's last plugin is srv6-nat.
+// HasEntry reports whether the conflist's last plugin is berth.
 func HasEntry(data []byte) bool {
 	o, err := parseObject(data)
 	if err != nil {

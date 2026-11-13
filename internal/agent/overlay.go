@@ -7,7 +7,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	egressv1 "github.com/srv6-nat/srv6-nat/api/v1alpha1"
+	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
 )
 
 // overlayTTL bounds how long a local write is remembered while waiting for the

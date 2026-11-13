@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end test of srv6-nat in kind, from nothing.
+# End-to-end test of berth in kind, from nothing.
 #
-#   hack/e2e/run.sh                 # recreate cluster "srv6nat", build, deploy, run all checks
+#   hack/e2e/run.sh                 # recreate cluster "berth", build, deploy, run all checks
 #   REUSE=1 hack/e2e/run.sh         # keep an existing cluster (redeploys image + manifests)
 #   PREBUILT=1 hack/e2e/run.sh      # build the binary on the host (fast) instead of the Dockerfile
 #   SKIP_BUILD=1 hack/e2e/run.sh    # (with REUSE=1) use the images already loaded in kind
@@ -66,8 +66,8 @@ build_images() {
   if [ "${PREBUILT:-0}" = 1 ]; then
     log "building $IMG from a host-built binary"
     local ctx; ctx=$(mktemp -d)
-    (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ctx/srv6-nat" ./cmd/srv6-nat &&
-      CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ctx/srv6-nat-cni" ./cmd/srv6-nat-cni) || die "go build failed"
+    (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ctx/berth" ./cmd/berth &&
+      CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ctx/berth-cni" ./cmd/berth-cni) || die "go build failed"
     cp "$HERE/Dockerfile.prebuilt" "$ctx/Dockerfile"
     d build -q --network host -t "$IMG" "$ctx" >/dev/null || die "image build failed"
     rm -rf "$ctx"
@@ -84,9 +84,9 @@ deploy() {
   kc apply -k "$HERE/overlay" >/dev/null || die "apply failed"
   agent_chain "$CHAIN"
   # pick up a rebuilt image with the same tag when reusing a cluster
-  kc -n "$SYS_NS" rollout restart ds/srv6-nat-agent deploy/srv6-nat-controller >/dev/null
-  kc -n "$SYS_NS" rollout status ds/srv6-nat-agent --timeout=180s >/dev/null || die "agents not ready"
-  kc -n "$SYS_NS" rollout status deploy/srv6-nat-controller --timeout=180s >/dev/null || die "controller not ready"
+  kc -n "$SYS_NS" rollout restart ds/berth-agent deploy/berth-controller >/dev/null
+  kc -n "$SYS_NS" rollout status ds/berth-agent --timeout=180s >/dev/null || die "agents not ready"
+  kc -n "$SYS_NS" rollout status deploy/berth-controller --timeout=180s >/dev/null || die "controller not ready"
   cni_native_enable
 }
 
@@ -151,14 +151,14 @@ create_egress() {
   local excl="" c
   for c in $POD_CIDRS $SVC_CIDRS; do excl+="    - $c"$'\n'; done
   kc apply -f - >/dev/null <<EOF || die "EgressNAT apply failed"
-apiVersion: egress.srv6nat.io/v1alpha1
+apiVersion: egress.berth.dev/v1alpha1
 kind: EgressNAT
 metadata:
   name: $EGRESS
 spec:
   egressIPs: [$EIP4, $EIP6]
   podSelector:
-    matchLabels: {srv6nat-e2e: client}
+    matchLabels: {berth-e2e: client}
   gatewayNodeSelector:
     $GW_LABEL: "true"
   blockSize: $BLOCK_SIZE
@@ -292,7 +292,7 @@ EOF
   t0=$(now)
   local saw_draining=0 end=$(( $(now) + 180 ))
   while (( $(now) < end )); do
-    if kc get portblocks -l "egress.srv6nat.io/node=$W1" -o json | jq -e '.items[]|select(.status.state=="Draining")' >/dev/null 2>&1; then saw_draining=1; fi
+    if kc get portblocks -l "egress.berth.dev/node=$W1" -o json | jq -e '.items[]|select(.status.state=="Draining")' >/dev/null 2>&1; then saw_draining=1; fi
     [ "$(block_count "$W1" IPv4)" = 1 ] && break
     sleep 2
   done
@@ -332,7 +332,7 @@ metadata: {name: peer}
 spec:
   ipFamilyPolicy: RequireDualStack
   ipFamilies: [IPv4, IPv6]
-  selector: {srv6nat-e2e: peer}
+  selector: {berth-e2e: peer}
   ports: [{port: 9000, targetPort: 9000, protocol: TCP}]
 EOF
   local n
@@ -465,13 +465,13 @@ phase_failover() {
   local t_gone t_clean t_acq
   t_fail=$(now)
   kc label node "$old" "$DISABLE_LABEL=true" --overwrite >/dev/null
-  wait_until 60 '[ -z "$(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=srv6-nat-agent --field-selector spec.nodeName="$old" -o name)" ]'
+  wait_until 60 '[ -z "$(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=berth-agent --field-selector spec.nodeName="$old" -o name)" ]'
   t_gone=$(now)
-  kc -n "$SYS_NS" delete pod srv6nat-cleanup --ignore-not-found >/dev/null
+  kc -n "$SYS_NS" delete pod berth-cleanup --ignore-not-found >/dev/null
   kc -n "$SYS_NS" apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
-metadata: {name: srv6nat-cleanup}
+metadata: {name: berth-cleanup}
 spec:
   nodeName: $old
   hostNetwork: true
@@ -484,16 +484,16 @@ spec:
     args: [cleanup]
     securityContext: {privileged: true}
 EOF
-  wait_until 60 '[ "$(kc -n "$SYS_NS" get pod srv6nat-cleanup -o jsonpath="{.status.phase}")" = Succeeded ]'
+  wait_until 60 '[ "$(kc -n "$SYS_NS" get pod berth-cleanup -o jsonpath="{.status.phase}")" = Succeeded ]'
   t_clean=$(now)
   local leftovers
-  leftovers=$(nsh "$old" "nft list table inet srv6nat 2>/dev/null | head -1; ip -o link show | grep -o 'srv6nat-[a-z]*'; ip rule show | grep 'proto 83'; ip -6 rule show | grep 'proto 83'; ip route show table all proto 83; ip -6 route show table all proto 83; ip neigh show proxy; ip -6 neigh show proxy" 2>/dev/null)
-  check $g "'srv6-nat cleanup' wiped the old gateway" "pod $(kc -n "$SYS_NS" get pod srv6nat-cleanup -o jsonpath='{.status.phase}'): $(kc -n "$SYS_NS" logs srv6nat-cleanup 2>&1 | tail -1); leftovers: [$(echo "$leftovers" | xargs)]" test -z "$leftovers"
+  leftovers=$(nsh "$old" "nft list table inet berth 2>/dev/null | head -1; ip -o link show | grep -o 'berth-[a-z]*'; ip rule show | grep 'proto 83'; ip -6 rule show | grep 'proto 83'; ip route show table all proto 83; ip -6 route show table all proto 83; ip neigh show proxy; ip -6 neigh show proxy" 2>/dev/null)
+  check $g "'berth cleanup' wiped the old gateway" "pod $(kc -n "$SYS_NS" get pod berth-cleanup -o jsonpath='{.status.phase}'): $(kc -n "$SYS_NS" logs berth-cleanup 2>&1 | tail -1); leftovers: [$(echo "$leftovers" | xargs)]" test -z "$leftovers"
 
   wait_until 90 '[ "$(gateway_node)" = "$new" ]'
   t_take=$(now)
-  t_acq=$(date -d "$(kc -n "$SYS_NS" get lease "srv6nat-gw-$EGRESS" -o jsonpath='{.spec.acquireTime}')" +%s 2>/dev/null || echo 0)
-  check $g "gateway taken over by $new" "status.gatewayNode=$(gateway_node), lease holder $(kc -n "$SYS_NS" get lease "srv6nat-gw-$EGRESS" -o jsonpath='{.spec.holderIdentity}')" test "$(gateway_node)" = "$new"
+  t_acq=$(date -d "$(kc -n "$SYS_NS" get lease "berth-gw-$EGRESS" -o jsonpath='{.spec.acquireTime}')" +%s 2>/dev/null || echo 0)
+  check $g "gateway taken over by $new" "status.gatewayNode=$(gateway_node), lease holder $(kc -n "$SYS_NS" get lease "berth-gw-$EGRESS" -o jsonpath='{.spec.holderIdentity}')" test "$(gateway_node)" = "$new"
   echo "    timeline: agent removal requested t=0, agent pod gone +$((t_gone - t_fail))s, old dataplane wiped +$((t_clean - t_fail))s, lease acquired by $new +$((t_acq - t_fail))s (= $((t_acq - t_gone))s after the old agent stopped)"
   t_take=$t_acq
 
@@ -540,9 +540,9 @@ EOF
 
   # restore the old node's agent; the new gateway keeps the lease
   for pod in client-w1 client-w2; do kcn exec "$pod" -- sh -c 'pkill socat; true' >/dev/null 2>&1; done
-  kc -n "$SYS_NS" delete pod srv6nat-cleanup --ignore-not-found >/dev/null
+  kc -n "$SYS_NS" delete pod berth-cleanup --ignore-not-found >/dev/null
   kc label node "$old" "$DISABLE_LABEL-" >/dev/null
-  kc -n "$SYS_NS" rollout status ds/srv6-nat-agent --timeout=120s >/dev/null
+  kc -n "$SYS_NS" rollout status ds/berth-agent --timeout=120s >/dev/null
   sleep 8
   check $g "gateway stays on $new after $old's agent returns" "gatewayNode=$(gateway_node)" test "$(gateway_node)" = "$new"
   matrix_check $g "$CP" client-cp 4 tcp
@@ -584,7 +584,7 @@ plain_pod_on() { case $1 in "$W1") echo plain-w1;; "$W2") echo plain-w2;; "$CP")
 # A gap above the bound is accepted only when it is shown not to be a network
 # event: no TCP retransmission on the session in either direction (pod and
 # world side), and the control session of an unselected pod on the same node
-# (not touched by srv6-nat, NATed by the CNI) also stalled >= RS_CTL_STALL in
+# (not touched by berth, NATed by the CNI) also stalled >= RS_CTL_STALL in
 # the same time window (+-1 s). That is what a restarting cilium-agent does to
 # the 2 CPUs of this host. The raw gap, retransmits and control gap are always
 # printed.
@@ -670,8 +670,8 @@ print(tot, len(bad), " ".join(bad[:4]))
 }
 
 rs_dp_snapshot() { # node
-  nsh "$1" "nft -a list table inet srv6nat 2>&1 | head -1; nft -s list table inet srv6nat 2>&1
-    ip -o link show | grep 'srv6nat-'
+  nsh "$1" "nft -a list table inet berth 2>&1 | head -1; nft -s list table inet berth 2>&1
+    ip -o link show | grep 'berth-'
     ip -4 route show table all proto 83; ip -6 route show table all proto 83
     ip -4 rule show | grep 'proto 83'; ip -6 rule show | grep 'proto 83'
     ip -4 neigh show proxy; ip -6 neigh show proxy" 2>&1
@@ -685,7 +685,7 @@ rs_quiet() { # one block per family on each node with a client pod, none drainin
 }
 rs_blocks_snapshot() { kc get portblocks -o json | jq -r '.items[]|"\(.metadata.name)/\(.metadata.uid)"' | sort | xargs; }
 
-agent_pod() { kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=srv6-nat-agent --field-selector spec.nodeName="$1" -o jsonpath='{.items[0].metadata.name}'; }
+agent_pod() { kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=berth-agent --field-selector spec.nodeName="$1" -o jsonpath='{.items[0].metadata.name}'; }
 agent_ready() { # node [not-this-pod]
   local p; p=$(agent_pod "$1")
   [ -n "$p" ] && [ "$p" != "${2:-}" ] &&
@@ -717,7 +717,7 @@ restart_agent_delete() { # node
 }
 restart_agent_kill() { # node
   local node=$1 n0; n0=$(agent_restarts "$1")
-  nsh "$node" "pkill -9 -f '^/usr/local/bin/srv6-nat agent'" || return 1
+  nsh "$node" "pkill -9 -f '^/usr/local/bin/berth agent'" || return 1
   wait_until 120 '[ "$(agent_restarts "$node")" -gt "$n0" ] && agent_ready "$node"'
 }
 
@@ -841,7 +841,7 @@ phase_restart() {
   rs_scenario "agent@source kill-9" restart_agent_kill "$src"
   rs_scenario "agent@gateway delete" restart_agent_delete "$(gateway_node)"
   rs_scenario "agent@gateway kill-9" restart_agent_kill "$(gateway_node)"
-  rs_scenario "controller" rollout_all "$SYS_NS deploy/srv6-nat-controller"
+  rs_scenario "controller" rollout_all "$SYS_NS deploy/berth-controller"
   if has_kube_proxy; then
     rs_scenario "kube-proxy" rollout_all "kube-system ds/kube-proxy"
   else
@@ -849,14 +849,14 @@ phase_restart() {
   fi
   local cw all; mapfile -t cw < <(cni_workloads)
   rs_scenario "cni $CNI" rollout_all "${cw[@]}"
-  all=("$SYS_NS ds/srv6-nat-agent" "$SYS_NS deploy/srv6-nat-controller" "${cw[@]}")
+  all=("$SYS_NS ds/berth-agent" "$SYS_NS deploy/berth-controller" "${cw[@]}")
   has_kube_proxy && all+=("kube-system ds/kube-proxy")
   rs_scenario "all at once" rollout_all "${all[@]}"
 }
 
 dump_debug() {
   log "debug: agents' last log lines"
-  kc -n "$SYS_NS" logs -l app.kubernetes.io/name=srv6-nat-agent --tail=5 --prefix 2>&1 | tail -30
+  kc -n "$SYS_NS" logs -l app.kubernetes.io/name=berth-agent --tail=5 --prefix 2>&1 | tail -30
   kc get portblocks -o wide 2>&1 | head -40
 }
 
@@ -864,7 +864,7 @@ dump_debug() {
 declare -A AGENT_ERR AGENT_ERR_TEXT
 agent_errors_snapshot() {
   local p c l
-  for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=srv6-nat-agent -o name); do
+  for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=berth-agent -o name); do
     l=$(kc -n "$SYS_NS" logs "$p" 2>/dev/null | grep '"level":"error"')
     c=$(grep -c . <<<"$l")
     if (( c > ${AGENT_ERR[$p]:-0} )); then

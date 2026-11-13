@@ -8,7 +8,7 @@ import (
 
 	"github.com/go-logr/logr"
 
-	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+	"github.com/chdxD1/berth/internal/dataplane"
 )
 
 func v4pkt(src, dst string) []byte {

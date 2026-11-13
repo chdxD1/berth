@@ -14,7 +14,7 @@ import (
 	"github.com/go-logr/logr"
 )
 
-var entry = map[string]any{"type": "srv6-nat", "socket": "/run/srv6-nat/cni.sock", "timeout": "10s", "failurePolicy": "Fail"}
+var entry = map[string]any{"type": "berth", "socket": "/run/berth/cni.sock", "timeout": "10s", "failurePolicy": "Fail"}
 
 const kindnet = `{
 	"cniVersion": "0.3.1",
@@ -56,7 +56,7 @@ func TestPatchIdempotentAndKeepsEverythingElse(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatal(changed, err)
 	}
-	if types(t, out) != "ptp,portmap,srv6-nat" {
+	if types(t, out) != "ptp,portmap,berth" {
 		t.Fatal(types(t, out))
 	}
 	// key order kept, other plugins byte-identical after compaction
@@ -89,17 +89,17 @@ func TestPatchForeignEdits(t *testing.T) {
 	c["plugins"] = append(c["plugins"].([]any), map[string]any{"type": "bandwidth"})
 	edited, _ := json.Marshal(c)
 	out2, changed, err := Patch(edited, entry)
-	if err != nil || !changed || types(t, out2) != "ptp,portmap,bandwidth,srv6-nat" {
+	if err != nil || !changed || types(t, out2) != "ptp,portmap,bandwidth,berth" {
 		t.Fatalf("%v %v %s", changed, err, types(t, out2))
 	}
 	// a stale entry (other settings) is replaced, duplicates removed
 	_ = json.Unmarshal(out, &c)
 	ps := c["plugins"].([]any)
-	ps[2] = map[string]any{"type": "srv6-nat", "timeout": "1s"}
-	c["plugins"] = append([]any{map[string]any{"type": "srv6-nat"}}, ps...)
+	ps[2] = map[string]any{"type": "berth", "timeout": "1s"}
+	c["plugins"] = append([]any{map[string]any{"type": "berth"}}, ps...)
 	edited, _ = json.Marshal(c)
 	out3, changed, err := Patch(edited, entry)
-	if err != nil || !changed || types(t, out3) != "ptp,portmap,srv6-nat" || !strings.Contains(string(out3), `"timeout": "10s"`) {
+	if err != nil || !changed || types(t, out3) != "ptp,portmap,berth" || !strings.Contains(string(out3), `"timeout": "10s"`) {
 		t.Fatalf("%v %v %s", changed, err, out3)
 	}
 	// the CNI rewrote its file from scratch: the entry is added again
@@ -140,7 +140,7 @@ func TestUnpatch(t *testing.T) {
 }
 
 func TestActiveFile(t *testing.T) {
-	if f := ActiveFile([]string{"10-kindnet.conflist", "05-cilium.conflist", ".srv6-nat-1.tmp", "README", "99-x.json", "10-calico.conflist.cilium_bak"}); f != "05-cilium.conflist" {
+	if f := ActiveFile([]string{"10-kindnet.conflist", "05-cilium.conflist", ".berth-1.tmp", "README", "99-x.json", "10-calico.conflist.cilium_bak"}); f != "05-cilium.conflist" {
 		t.Fatal(f)
 	}
 	if f := ActiveFile([]string{"10-a.conflist", "10-a.conf"}); f != "10-a.conf" {
@@ -153,7 +153,7 @@ func TestActiveFile(t *testing.T) {
 
 func newInstaller(t *testing.T) (*Installer, string, string) {
 	conf, bin := t.TempDir(), t.TempDir()
-	src := filepath.Join(t.TempDir(), "srv6-nat-cni")
+	src := filepath.Join(t.TempDir(), "berth-cni")
 	if err := os.WriteFile(src, []byte("#!plugin v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -175,10 +175,10 @@ func TestEnsureAndFightDetection(t *testing.T) {
 	}
 	st, _ := os.Stat(p)
 	data, _ := os.ReadFile(p)
-	if st.Mode().Perm() != 0o600 || types(t, data) != "ptp,portmap,srv6-nat" {
+	if st.Mode().Perm() != 0o600 || types(t, data) != "ptp,portmap,berth" {
 		t.Fatalf("mode %v, %s", st.Mode(), data)
 	}
-	if left, _ := filepath.Glob(filepath.Join(conf, ".srv6-nat-*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(conf, ".berth-*")); len(left) != 0 {
 		t.Fatalf("temp files left: %v", left)
 	}
 	if _, wrote, _ := i.Ensure(); wrote {
@@ -221,7 +221,7 @@ func TestInstallBinaryAndCleanup(t *testing.T) {
 	if c, _ := i.InstallBinary(); c {
 		t.Fatal("same content: no rewrite")
 	}
-	st, _ := os.Stat(filepath.Join(bin, "srv6-nat"))
+	st, _ := os.Stat(filepath.Join(bin, "berth"))
 	if st.Mode().Perm()&0o111 == 0 {
 		t.Fatal("not executable")
 	}
@@ -236,18 +236,18 @@ func TestInstallBinaryAndCleanup(t *testing.T) {
 	if types(t, data) != "ptp,portmap" {
 		t.Fatal(string(data))
 	}
-	if _, err := os.Stat(filepath.Join(bin, "srv6-nat")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(bin, "berth")); !os.IsNotExist(err) {
 		t.Fatal("binary not removed")
 	}
 	// native: a .conflist the CNI owns still references the plugin -> keep the binary
 	_, _ = i.InstallBinary()
 	_ = os.WriteFile(filepath.Join(conf, "05-cilium.conflist.cilium_bak"), []byte("ignored"), 0o644)
-	_ = os.WriteFile(filepath.Join(conf, "00-native.conf"), []byte(`{"cniVersion":"1.0.0","name":"n","type":"srv6-nat"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(conf, "00-native.conf"), []byte(`{"cniVersion":"1.0.0","name":"n","type":"berth"}`), 0o644)
 	out.Reset()
 	if err := Cleanup(conf, bin, &out); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(bin, "srv6-nat")); err != nil {
+	if _, err := os.Stat(filepath.Join(bin, "berth")); err != nil {
 		t.Fatal("binary removed although still referenced")
 	}
 	if err := Cleanup(filepath.Join(conf, "missing"), bin, &out); err != nil {

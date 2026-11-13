@@ -7,7 +7,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// GC reasons of srv6nat_controller_portblock_gc_total.
+// GC reasons of berth_controller_portblock_gc_total.
 const (
 	ReasonEgressDeleted = "egress_deleted"
 	ReasonNodeDeleted   = "node_deleted"
@@ -46,7 +46,7 @@ type egressSnap struct {
 // NewMetrics returns the controller metrics (not registered yet).
 func NewMetrics() *Metrics {
 	m := &Metrics{gc: prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "srv6nat_controller_portblock_gc_total",
+		Name: "berth_controller_portblock_gc_total",
 		Help: "PortBlocks the controller deleted as a safety net, by reason: egress_deleted, node_deleted, egress_ip_mismatch, invalid_block (not a valid block of the current spec), overlap.",
 	}, []string{"reason"})}
 	for _, r := range gcReasons {
@@ -70,13 +70,13 @@ func (m *Metrics) publish(s []egressSnap) {
 }
 
 var (
-	dBlocksAllocated = prometheus.NewDesc("srv6nat_egress_blocks_allocated", "PortBlocks that exist for the egress and family (all nodes, active and draining).", []string{"egress", "family"}, nil)
-	dBlocksTotal     = prometheus.NewDesc("srv6nat_egress_blocks_total", "Capacity of the egress' port range in blocks (portRange / blockSize).", []string{"egress", "family"}, nil)
-	dAllocRatio      = prometheus.NewDesc("srv6nat_egress_allocation_ratio", "srv6nat_egress_blocks_allocated / srv6nat_egress_blocks_total.", []string{"egress", "family"}, nil)
-	dNodes           = prometheus.NewDesc("srv6nat_egress_nodes_with_blocks", "Distinct nodes that hold at least one block of the egress and family.", []string{"egress", "family"}, nil)
-	dValid           = prometheus.NewDesc("srv6nat_egress_valid", "1 when the EgressNAT spec is valid (condition Valid), 0 when it is rejected.", []string{"egress"}, nil)
-	dGateway         = prometheus.NewDesc("srv6nat_egress_gateway_elected", "1 when status.gatewayNode names an existing node (condition GatewayElected).", []string{"egress"}, nil)
-	dOverlap         = prometheus.NewDesc("srv6nat_egress_destination_overlap", "1 when another EgressNAT lists an identical destination prefix (condition DestinationOverlap).", []string{"egress"}, nil)
+	dBlocksAllocated = prometheus.NewDesc("berth_egress_blocks_allocated", "PortBlocks that exist for the egress and family (all nodes, active and draining).", []string{"egress", "family"}, nil)
+	dBlocksTotal     = prometheus.NewDesc("berth_egress_blocks_total", "Capacity of the egress' port range in blocks (portRange / blockSize).", []string{"egress", "family"}, nil)
+	dAllocRatio      = prometheus.NewDesc("berth_egress_allocation_ratio", "berth_egress_blocks_allocated / berth_egress_blocks_total.", []string{"egress", "family"}, nil)
+	dNodes           = prometheus.NewDesc("berth_egress_nodes_with_blocks", "Distinct nodes that hold at least one block of the egress and family.", []string{"egress", "family"}, nil)
+	dValid           = prometheus.NewDesc("berth_egress_valid", "1 when the EgressNAT spec is valid (condition Valid), 0 when it is rejected.", []string{"egress"}, nil)
+	dGateway         = prometheus.NewDesc("berth_egress_gateway_elected", "1 when status.gatewayNode names an existing node (condition GatewayElected).", []string{"egress"}, nil)
+	dOverlap         = prometheus.NewDesc("berth_egress_destination_overlap", "1 when another EgressNAT lists an identical destination prefix (condition DestinationOverlap).", []string{"egress"}, nil)
 )
 
 // Describe implements prometheus.Collector.

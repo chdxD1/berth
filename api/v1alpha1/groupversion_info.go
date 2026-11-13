@@ -1,6 +1,6 @@
-// Package v1alpha1 contains the egress.srv6nat.io/v1alpha1 API types.
+// Package v1alpha1 contains the egress.berth.dev/v1alpha1 API types.
 // +kubebuilder:object:generate=true
-// +groupName=egress.srv6nat.io
+// +groupName=egress.berth.dev
 package v1alpha1
 
 import (
@@ -10,7 +10,7 @@ import (
 
 var (
 	// GroupVersion is the group/version used to register these objects.
-	GroupVersion = schema.GroupVersion{Group: "egress.srv6nat.io", Version: "v1alpha1"}
+	GroupVersion = schema.GroupVersion{Group: "egress.berth.dev", Version: "v1alpha1"}
 
 	// SchemeBuilder adds the types to a scheme.
 	SchemeBuilder = &scheme.Builder{GroupVersion: GroupVersion}

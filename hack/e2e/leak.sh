@@ -32,12 +32,12 @@ leak_excl() { local c out=""; for c in $POD_CIDRS $SVC_CIDRS; do out+="$c "; don
 leak_egress_create() {
   local name=$1 pol=$2 pmin=${3:-1024} pmax=${4:-65535} bs=${5:-$LEAK_BS}
   kc apply -f - >/dev/null <<EOF || die "EgressNAT $name apply failed"
-apiVersion: egress.srv6nat.io/v1alpha1
+apiVersion: egress.berth.dev/v1alpha1
 kind: EgressNAT
 metadata: {name: $name}
 spec:
   egressIPs: [$LEIP4, $LEIP6]
-  podSelector: {matchLabels: {srv6nat-e2e: $name}}
+  podSelector: {matchLabels: {berth-e2e: $name}}
   gatewayNodeSelector: {$GW_LABEL: "true"}
   blockSize: $bs
   portRange: {min: $pmin, max: $pmax}
@@ -85,7 +85,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: $name
-  labels: {srv6nat-e2e: $role, srv6nat-leak: "true"}
+  labels: {berth-e2e: $role, berth-leak: "true"}
 spec:
   nodeName: $node
   shareProcessNamespace: true
@@ -165,7 +165,7 @@ leak_wait_flooded() { # pods...: all flood scripts finished (or 60 s)
 }
 
 leak_counters() { # node egress -> "drop4/drop6 hold4/hold6"
-  local c; c=$(nx "$1" nft -j list counters table inet srv6nat 2>/dev/null)
+  local c; c=$(nx "$1" nft -j list counters table inet berth 2>/dev/null)
   echo "$c" | jq -r --arg e "$2" '[.nftables[]|.counter?|select(.)|{(.name): .packets}]|add // {} |
     "drop \(.["drop_v4_"+$e] // 0)/\(.["drop_v6_"+$e] // 0) hold \(.["hold_v4_"+$e] // 0)/\(.["hold_v6_"+$e] // 0)"'
 }
@@ -260,24 +260,24 @@ leak_mode() {
 leak_del_hygiene() { # label node ip4 ip6
   local g=leak label=$1 n=$2 ip4=$3 ip6=$4 inset ct
   sleep 3
-  inset=$(nx "$n" nft list table inet srv6nat 2>/dev/null | grep -cwF -e "$ip4" -e "$ip6")
+  inset=$(nx "$n" nft list table inet berth 2>/dev/null | grep -cwF -e "$ip4" -e "$ip6")
   ct=$( (nx "$n" conntrack -L -f ipv4 --orig-src "$ip4" --reply-dst "$LEIP4" 2>/dev/null; nx "$n" conntrack -L -f ipv6 --orig-src "$ip6" --reply-dst "$LEIP6" 2>/dev/null) | grep -c .)
-  check $g "$label: DEL removes the pod address from the nft sets" "$ip4 / $ip6 found $inset times in table inet srv6nat on $n" test "$inset" = 0
+  check $g "$label: DEL removes the pod address from the nft sets" "$ip4 / $ip6 found $inset times in table inet berth on $n" test "$inset" = 0
   check $g "$label: DEL flushes the pod's conntrack entries on the egress IPs" "$ct entries orig-src $ip4/$ip6 reply-dst $LEIP4/$LEIP6 on $n" test "$ct" = 0
 }
 
 # --------------------------------------------------- chain on / chain off
-chain_entry_ok() { # node: the active conflist ends with srv6-nat
-  nsh "$1" 'f=$(ls /etc/cni/net.d | grep -E "\.(conf|conflist|json)$" | sort | head -1); jq -e ".plugins[-1].type == \"srv6-nat\"" "/etc/cni/net.d/$f"' >/dev/null 2>&1
+chain_entry_ok() { # node: the active conflist ends with berth
+  nsh "$1" 'f=$(ls /etc/cni/net.d | grep -E "\.(conf|conflist|json)$" | sort | head -1); jq -e ".plugins[-1].type == \"berth\"" "/etc/cni/net.d/$f"' >/dev/null 2>&1
 }
 chain_active_file() { nsh "$1" 'ls /etc/cni/net.d | grep -E "\.(conf|conflist|json)$" | sort | head -1'; }
 
 # agent_chain <off|native|auto>: set --cni-chain and roll the agents
 agent_chain() {
   local args
-  args=$(kc -n "$SYS_NS" get ds srv6-nat-agent -o json | jq -c --arg m "--cni-chain=$1" '[.spec.template.spec.containers[0].args[] | select(startswith("--cni-chain=")|not)] + [$m]')
-  kc -n "$SYS_NS" patch ds srv6-nat-agent --type=json -p "[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":$args}]" >/dev/null
-  kc -n "$SYS_NS" rollout status ds/srv6-nat-agent --timeout=180s >/dev/null
+  args=$(kc -n "$SYS_NS" get ds berth-agent -o json | jq -c --arg m "--cni-chain=$1" '[.spec.template.spec.containers[0].args[] | select(startswith("--cni-chain=")|not)] + [$m]')
+  kc -n "$SYS_NS" patch ds berth-agent --type=json -p "[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":$args}]" >/dev/null
+  kc -n "$SYS_NS" rollout status ds/berth-agent --timeout=180s >/dev/null
 }
 
 chain_off() {
@@ -288,13 +288,13 @@ chain_off() {
     kc -n kube-system rollout restart ds/cilium >/dev/null && kc -n kube-system rollout status ds/cilium --timeout=300s >/dev/null
   else
     agent_chain off
-    for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=srv6-nat-agent -o name); do
-      kc -n "$SYS_NS" exec "$p" -- srv6-nat cleanup --dataplane=false --cni-conf-dir=/host/etc/cni/net.d --cni-bin-dir=/host/opt/cni/bin >/dev/null
+    for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=berth-agent -o name); do
+      kc -n "$SYS_NS" exec "$p" -- berth cleanup --dataplane=false --cni-conf-dir=/host/etc/cni/net.d --cni-bin-dir=/host/opt/cni/bin >/dev/null
     done
   fi
   for n in "$CP" "${WORKERS[@]}"; do wait_until 60 '! chain_entry_ok "$n"'; done
   local on=0; for n in "$CP" "${WORKERS[@]}"; do chain_entry_ok "$n" && on=$((on+1)); done
-  check leak "chain off: no node has the srv6-nat entry" "$on nodes still chained ($(chain_active_file "$W1"))" test "$on" = 0
+  check leak "chain off: no node has the berth entry" "$on nodes still chained ($(chain_active_file "$W1"))" test "$on" = 0
 }
 
 chain_on() {
@@ -308,7 +308,7 @@ chain_on() {
   fi
   for n in "$CP" "${WORKERS[@]}"; do wait_until 60 'chain_entry_ok "$n"'; done
   local on=0; for n in "$CP" "${WORKERS[@]}"; do chain_entry_ok "$n" && on=$((on+1)); done
-  check leak "chain on: every node's active conflist ends with srv6-nat" "$on/3 nodes ($(chain_active_file "$W1"))" test "$on" = 3
+  check leak "chain on: every node's active conflist ends with berth" "$on/3 nodes ($(chain_active_file "$W1"))" test "$on" = 3
 }
 
 # ------------------------------------------------------------ exhaustion
@@ -353,7 +353,7 @@ leak_exhaustion() { # policy
       local h; h=$(echo "$c1" | sed -n 's/.*hold \([0-9]*\)\/\([0-9]*\)$/\1 \2/p')
       check $g "exhaustion Hold: packets were queued (hold counter v4+v6)" "$c1" bash -c "set -- $h; [ \"\${1:-0}\" -gt 0 ] && [ \"\${2:-0}\" -gt 0 ]"
       local tmo; tmo=$(hold_metric "$L" "$name" timeout)
-      check $g "exhaustion Hold: held packets dropped after the hold timeout" "srv6nat_hold_packets_total{result=timeout} = $tmo on $L" test "${tmo%.*}" -gt 0
+      check $g "exhaustion Hold: held packets dropped after the hold timeout" "berth_hold_packets_total{result=timeout} = $tmo on $L" test "${tmo%.*}" -gt 0
       # phase 2: the port range grows, the agent claims a block and releases
       # what it holds (accept -> nat postrouting with the fresh rule)
       leak_capture_start "$tag-release"
@@ -364,7 +364,7 @@ leak_exhaustion() { # policy
       read -r tot ok lk fl ll srcs protos ic4 ic6 fok _ < <(leak_analyze "$tag-release")
       local rel; rel=$(hold_metric "$L" "$name" released)
       echo "    exhaustion Hold, range widened: world got $tot packets ($ok from the EIP, first $(python3 -c "print('%.2f' % (${fok:-0} - $t_patch))")s after the patch; $lk leaked: $srcs); released $rel; blocks $(kc get portblocks -o json | jq --arg e "$name" '[.items[]|select(.spec.egressNAT==$e)]|length'); counters $(leak_counters "$L" "$name")"
-      check $g "Hold: after a block becomes available, held packets are released" "srv6nat_hold_packets_total{result=released} = $rel on $L" test "${rel%.*}" -gt 0
+      check $g "Hold: after a block becomes available, held packets are released" "berth_hold_packets_total{result=released} = $rel on $L" test "${rel%.*}" -gt 0
       check $g "Hold: released traffic leaves with the EIP only" "world: $tot packets, $ok from the EIP, $lk leaked ($srcs)" test "$lk" = 0 -a "$ok" -gt 0
       ;;
     Allow)
@@ -375,7 +375,7 @@ leak_exhaustion() { # policy
 }
 
 hold_metric() { # node egress result
-  nx "$1" curl -s "${NODE_IP4[$1]}:9811/metrics" 2>/dev/null | awk -v e="$2" -v r="$3" '$1 ~ /^srv6nat_hold_packets_total/ && index($1, "egress=\""e"\"") && index($1, "result=\""r"\"") {s+=$2} END{print s+0}'
+  nx "$1" curl -s "${NODE_IP4[$1]}:9811/metrics" 2>/dev/null | awk -v e="$2" -v r="$3" '$1 ~ /^berth_hold_packets_total/ && index($1, "egress=\""e"\"") && index($1, "result=\""r"\"") {s+=$2} END{print s+0}'
 }
 
 # ------------------------------------------------------------ agent down
@@ -385,7 +385,7 @@ leak_agent_down() {
   gw=$(EGRESS=$name gateway_node); L=$W1; [ "$gw" = "$W1" ] && L=$W2
   log "group $g: agent down on $L (failurePolicy Fail), then back"
   kc label node "$L" "$DISABLE_LABEL=true" --overwrite >/dev/null
-  wait_until 60 '[ -z "$(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=srv6-nat-agent --field-selector spec.nodeName="$L" -o name)" ]'
+  wait_until 60 '[ -z "$(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=berth-agent --field-selector spec.nodeName="$L" -o name)" ]'
   leak_capture_start "$name"
   leak_pod "$sel" "$L" "$name"
   leak_pod "$plain" "$L" plain-ad sleep
@@ -393,7 +393,7 @@ leak_agent_down() {
   local ps pp evs
   ps=$(kcn get pod "$sel" -o jsonpath='{.status.phase}/{.status.containerStatuses[0].state.waiting.reason}')
   pp=$(kcn get pod "$plain" -o jsonpath='{.status.phase}/{.status.containerStatuses[0].state.waiting.reason}')
-  evs=$(kcn get events --field-selector involvedObject.name="$sel",reason=FailedCreatePodSandBox -o jsonpath='{.items[-1:].message}' | grep -o 'srv6-nat[^"]*' | head -1 | cut -c1-160)
+  evs=$(kcn get events --field-selector involvedObject.name="$sel",reason=FailedCreatePodSandBox -o jsonpath='{.items[-1:].message}' | grep -o 'berth[^"]*' | head -1 | cut -c1-160)
   check $g "agent down: selected pod does not start" "$sel: $ps; last sandbox error: ${evs:-none}" bash -c "[ '${ps%%/*}' != Running ] && [ -n '$evs' ]"
   check $g "agent down: unselected pod is blocked too (plugin cannot tell)" "$plain: $pp" test "${pp%%/*}" != Running
   leak_capture_stop
@@ -443,7 +443,7 @@ leak_restart() {
   check $g "$label restart: no packet of pods started meanwhile left un-NATed" "world: $tot packets, $ok from the EIP, $lk leaked ($srcs $protos)" test "$lk" = 0 -a "$ok" -gt 0
   # every pod went through the plugin (the agent logged its ADD)
   local logs="" p ungated=()
-  for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=srv6-nat-agent --field-selector spec.nodeName="$L" -o name) $( [ -n "$ap0" ] && echo "pod/$ap0"); do
+  for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=berth-agent --field-selector spec.nodeName="$L" -o name) $( [ -n "$ap0" ] && echo "pod/$ap0"); do
     logs+=$(kc -n "$SYS_NS" logs "$p" 2>/dev/null; kc -n "$SYS_NS" logs "$p" --previous 2>/dev/null)
   done
   for p in "${pods[@]}"; do
@@ -452,8 +452,8 @@ leak_restart() {
   local n on=0; for n in "$CP" "${WORKERS[@]}"; do chain_entry_ok "$n" && on=$((on+1)); done
   # re-asserts on any node during this window (CNI rewrote its conflist)
   local alllogs="" gaps
-  for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=srv6-nat-agent -o name); do alllogs+=$(kc -n "$SYS_NS" logs "$p" 2>/dev/null)$'\n'; done
-  gaps=$(grep '"chained srv6-nat into the CNI configuration"' <<<"$alllogs" | grep -v '"trigger":"start"' |
+  for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=berth-agent -o name); do alllogs+=$(kc -n "$SYS_NS" logs "$p" 2>/dev/null)$'\n'; done
+  gaps=$(grep '"chained berth into the CNI configuration"' <<<"$alllogs" | grep -v '"trigger":"start"' |
     awk -v t="$t0iso" 'match($0, /"ts":"[^"]*"/) { ts = substr($0, RSTART+6, 19); if (ts >= t) print }' | grep -o '"sinceChangeMs":[0-9]*' | cut -d: -f2 | xargs)
   echo "    $label: chain re-asserts on all nodes during the window (ms after the CNI's rewrite): ${gaps:-none}; pods without an agent ADD: ${ungated[*]:-none}"
   if (( ${#ungated[@]} == 0 )); then
@@ -468,7 +468,7 @@ leak_restart() {
 
 # active (not deleted) CNI registrations on a node: "<containerID>/<ns>/<name>/<uid> ..."
 active_regs() {
-  nsh "$1" 'cd /run/srv6-nat/registrations 2>/dev/null && for f in *.json; do [ -e "$f" ] && jq -r "select(.deleted == null) | \"\(.containerID)/\(.namespace)/\(.name)/\(.uid)\"" "$f"; done | sort | xargs'
+  nsh "$1" 'cd /run/berth/registrations 2>/dev/null && for f in *.json; do [ -e "$f" ] && jq -r "select(.deleted == null) | \"\(.containerID)/\(.namespace)/\(.name)/\(.uid)\"" "$f"; done | sort | xargs'
 }
 # regs_missing "<before>" "<after>": registrations gone although their pod
 # still exists with the same UID (a pod deleted meanwhile is unregistered by
@@ -488,7 +488,7 @@ leak_agent_restart() {
   local g=leak name="$LEAK_ROLE-agentrestart" gw L keep regs0 regs1 old
   leak_egress_create "$name" Drop
   gw=$(EGRESS=$name gateway_node); L=$W1; [ "$gw" = "$W1" ] && L=$W2
-  log "group $g: srv6-nat agent restart on $L while selected pods start"
+  log "group $g: berth agent restart on $L while selected pods start"
   keep="$name-keep"; leak_pod "$keep" "$L" "$name" sleep
   kcn wait --for=condition=Ready "pod/$keep" --timeout=120s >/dev/null 2>&1
   regs0=$(active_regs "$L")
@@ -506,7 +506,7 @@ leak_agent_restart() {
   local loaded; loaded=$(kc -n "$SYS_NS" logs "$(agent_pod "$L")" 2>/dev/null | grep -o '"msg":"loaded CNI registrations","count":[0-9]*' | grep -o '[0-9]*$' | head -1)
   check $g "agent restart: registrations survive" "$(echo "$regs0" | wc -w) active registrations before, $missing missing after; new agent loaded ${loaded:-0} files (tombstones of deleted pods included)" test "$missing" = 0 -a "${loaded:-0}" -ge "$(echo "$regs0" | wc -w)"
   local kip; kip=$(pod_ip "$keep" 4)
-  check $g "agent restart: running pod's address still in the dataplane" "$kip in table inet srv6nat on $L" bash -c "sudo docker exec $L nft list table inet srv6nat | grep -qwF '$kip'"
+  check $g "agent restart: running pod's address still in the dataplane" "$kip in table inet berth on $L" bash -c "sudo docker exec $L nft list table inet berth | grep -qwF '$kip'"
   local tot ok lk fl ll srcs rest
   read -r tot ok lk fl ll srcs rest < <(leak_analyze "$name")
   check $g "agent restart: no leak from pods started during the restart" "world: $tot packets, $ok from the EIP, $lk leaked ($srcs)" test "$lk" = 0 -a "$ok" -gt 0
@@ -517,7 +517,7 @@ leak_agent_restart() {
 phase_leak() {
   local g=leak
   log "group $g: CNI=$CNI${CILIUM_MODE:+/$CILIUM_MODE}, chain mode $CHAIN; world destination $WL4 / $WL6, leak egress IPs $LEIP4 / $LEIP6"
-  kcn delete pod -l srv6nat-leak=true --wait=true >/dev/null 2>&1
+  kcn delete pod -l berth-leak=true --wait=true >/dev/null 2>&1
   local e; for e in $(kc get egressnat -o name | grep "/$LEAK_ROLE-"); do leak_egress_delete "${e#*/}"; done
   chain_on
   leak_mode "chain on + Drop" Drop noleak

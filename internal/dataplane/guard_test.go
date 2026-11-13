@@ -107,7 +107,7 @@ func TestParseNFTObjectsAndUpdateScript(t *testing.T) {
 		t.Fatalf("chains %v base %v counters %v", o.Chains, o.Base, o.Counters)
 	}
 	// kernel listings quote nothing and use the same layout
-	listing := "table inet srv6nat {\n\tcounter drop_v4_x {\n\t\tpackets 3 bytes 4\n\t}\n\n\tset g0_v4_pods {\n\t\ttype ipv4_addr\n\t\telements = { 10.0.0.1 }\n\t}\n\n\tchain guard {\n\t\ttype filter hook forward priority filter + 10; policy accept;\n\t\tip saddr @g0_v4_pods counter packets 0 bytes 0\n\t}\n\n\tchain old_base {\n\t\ttype filter hook output priority filter; policy accept;\n\t}\n\n\tchain e9_v4 {\n\t}\n}\n"
+	listing := "table inet berth {\n\tcounter drop_v4_x {\n\t\tpackets 3 bytes 4\n\t}\n\n\tset g0_v4_pods {\n\t\ttype ipv4_addr\n\t\telements = { 10.0.0.1 }\n\t}\n\n\tchain guard {\n\t\ttype filter hook forward priority filter + 10; policy accept;\n\t\tip saddr @g0_v4_pods counter packets 0 bytes 0\n\t}\n\n\tchain old_base {\n\t\ttype filter hook output priority filter; policy accept;\n\t}\n\n\tchain e9_v4 {\n\t}\n}\n"
 	lo := parseNFTObjects(listing)
 	if !lo.Base["guard"] || !lo.Base["old_base"] || lo.Base["e9_v4"] || !contains(lo.Counters, "drop_v4_x") {
 		t.Fatalf("%+v", lo)
@@ -119,7 +119,7 @@ func TestParseNFTObjectsAndUpdateScript(t *testing.T) {
 	}
 	up := nftUpdateScript(def, lo, true)
 	head := up[:strings.Index(up, "# managed by")]
-	want := "add table inet srv6nat\nflush table inet srv6nat\nflush set inet srv6nat g0_v4_pods\ndelete chain inet srv6nat e9_v4\ndelete chain inet srv6nat old_base\ndelete counter inet srv6nat drop_v4_x\n"
+	want := "add table inet berth\nflush table inet berth\nflush set inet berth g0_v4_pods\ndelete chain inet berth e9_v4\ndelete chain inet berth old_base\ndelete counter inet berth drop_v4_x\n"
 	if head != want {
 		t.Fatalf("update head:\n%s\nwant:\n%s", head, want)
 	}
@@ -128,15 +128,15 @@ func TestParseNFTObjectsAndUpdateScript(t *testing.T) {
 	}
 	// the transition source -> unavailable deletes the stale maps and chains
 	up = nftUpdateScript(def, parseNFTObjects(old), true)
-	for _, want := range []string{"delete map inet srv6nat g1_v4_dst", "delete chain inet srv6nat e0_v4_b0", "flush map inet srv6nat g0_v4_dst", "flush set inet srv6nat g0_v6_pods"} {
+	for _, want := range []string{"delete map inet berth g1_v4_dst", "delete chain inet berth e0_v4_b0", "flush map inet berth g0_v4_dst", "flush set inet berth g0_v6_pods"} {
 		if !strings.Contains(up, want) {
 			t.Errorf("missing %q in\n%s", want, up)
 		}
 	}
-	if strings.Contains(up, "delete chain inet srv6nat postrouting") || strings.Contains(up, "delete table") {
+	if strings.Contains(up, "delete chain inet berth postrouting") || strings.Contains(up, "delete table") {
 		t.Errorf("base chains / the table must never be deleted in place:\n%s", up)
 	}
-	if !strings.HasPrefix(replaceScript(def), "table inet srv6nat\ndelete table inet srv6nat\n") {
+	if !strings.HasPrefix(replaceScript(def), "table inet berth\ndelete table inet berth\n") {
 		t.Fatal("replace script")
 	}
 }
@@ -151,7 +151,7 @@ func contains(l []string, s string) bool {
 }
 
 func TestParseCounters(t *testing.T) {
-	m, err := ParseCounters(`{"nftables": [{"metainfo": {"version": "1.0.6"}}, {"counter": {"family": "inet", "name": "drop_v4_e2e-leak", "table": "srv6nat", "handle": 3, "packets": 17, "bytes": 1020}}, {"counter": {"name": "sid_rx", "packets": 5}}]}`)
+	m, err := ParseCounters(`{"nftables": [{"metainfo": {"version": "1.0.6"}}, {"counter": {"family": "inet", "name": "drop_v4_e2e-leak", "table": "berth", "handle": 3, "packets": 17, "bytes": 1020}}, {"counter": {"name": "sid_rx", "packets": 5}}]}`)
 	if err != nil || m["drop_v4_e2e-leak"] != 17 || m["sid_rx"] != 5 || len(m) != 2 {
 		t.Fatalf("%v %v", m, err)
 	}
@@ -188,8 +188,8 @@ func TestResolve(t *testing.T) {
 }
 
 func TestCanonicalListing(t *testing.T) {
-	a := "table inet srv6nat {\n\tset s {\n\t\ttype ipv4_addr\n\t}\n\n\tchain b {\n\t\tjump c\n\t}\n\n\tchain c {\n\t}\n}\n"
-	b := "table inet srv6nat {\n\tchain c {\n\t}\n\n\tset s {\n\t\ttype ipv4_addr\n\t}\n\n\tchain b {\n\t\tjump c\n\t}\n}\n"
+	a := "table inet berth {\n\tset s {\n\t\ttype ipv4_addr\n\t}\n\n\tchain b {\n\t\tjump c\n\t}\n\n\tchain c {\n\t}\n}\n"
+	b := "table inet berth {\n\tchain c {\n\t}\n\n\tset s {\n\t\ttype ipv4_addr\n\t}\n\n\tchain b {\n\t\tjump c\n\t}\n}\n"
 	if canonicalListing(a) != canonicalListing(b) {
 		t.Fatalf("order must not matter:\n%s\n%s", canonicalListing(a), canonicalListing(b))
 	}

@@ -1,4 +1,4 @@
-// Package cni holds the node agent's side of the srv6-nat CNI chain plugin:
+// Package cni holds the node agent's side of the berth CNI chain plugin:
 // the registry of pod sandboxes the plugin reported, the unix-socket API the
 // plugin talks to, and the shared wire types.
 package cni
@@ -37,7 +37,7 @@ type Registration struct {
 func (r Registration) Active() bool { return r.Deleted == nil }
 
 // Registry keeps the registrations in memory and, when Dir is set, one JSON
-// file per sandbox under Dir (/run/srv6-nat/registrations on the host: tmpfs,
+// file per sandbox under Dir (/run/berth/registrations on the host: tmpfs,
 // cleared on reboot together with every sandbox). A restarted agent reloads it.
 type Registry struct {
 	Dir string

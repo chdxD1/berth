@@ -9,7 +9,7 @@ import (
 
 	"github.com/go-logr/logr"
 
-	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+	"github.com/chdxD1/berth/internal/dataplane"
 )
 
 // Holder implements onUnavailable: Hold. The guard queues new flows of a

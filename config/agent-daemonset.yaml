@@ -1,14 +1,14 @@
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: srv6-nat-agent
-  namespace: srv6-nat-system
+  name: berth-agent
+  namespace: berth-system
   labels:
-    app.kubernetes.io/name: srv6-nat-agent
+    app.kubernetes.io/name: berth-agent
 spec:
   selector:
     matchLabels:
-      app.kubernetes.io/name: srv6-nat-agent
+      app.kubernetes.io/name: berth-agent
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -16,36 +16,36 @@ spec:
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: srv6-nat-agent
+        app.kubernetes.io/name: berth-agent
       annotations:
         # Prometheus (annotation based discovery); see docs/monitoring.md
         prometheus.io/scrape: "true"
         prometheus.io/port: "9811"
         prometheus.io/path: /metrics
     spec:
-      serviceAccountName: srv6-nat-agent
+      serviceAccountName: berth-agent
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       # hostNetwork pods never go through CNI, so the agent can always start,
-      # even while the srv6-nat CNI plugin (failurePolicy Fail) blocks other
+      # even while the berth CNI plugin (failurePolicy Fail) blocks other
       # pods on the node because the agent is down.
       priorityClassName: system-node-critical
       # Runs on every node (control-plane included). Label a node with
-      # srv6nat.io/agent-disabled=true to take the agent off it; the dataplane
-      # it programmed stays in place until `srv6-nat cleanup` is run there.
+      # berth.dev/agent-disabled=true to take the agent off it; the dataplane
+      # it programmed stays in place until `berth cleanup` is run there.
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
               - matchExpressions:
-                  - key: srv6nat.io/agent-disabled
+                  - key: berth.dev/agent-disabled
                     operator: DoesNotExist
       tolerations:
         - operator: Exists
       terminationGracePeriodSeconds: 15
       containers:
         - name: agent
-          image: srv6-nat:dev
+          image: berth:dev
           imagePullPolicy: IfNotPresent
           args:
             - agent
@@ -77,8 +77,8 @@ spec:
             privileged: true
           volumeMounts:
             # CNI plugin socket + persisted registrations (tmpfs on the host)
-            - name: run-srv6-nat
-              mountPath: /run/srv6-nat
+            - name: run-berth
+              mountPath: /run/berth
             - name: cni-conf
               mountPath: /host/etc/cni/net.d
             - name: cni-bin
@@ -106,9 +106,9 @@ spec:
               cpu: 50m
               memory: 64Mi
       volumes:
-        - name: run-srv6-nat
+        - name: run-berth
           hostPath:
-            path: /run/srv6-nat
+            path: /run/berth
             type: DirectoryOrCreate
         - name: cni-conf
           hostPath:

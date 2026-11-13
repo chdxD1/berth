@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: portblocks.egress.srv6nat.io
+  name: portblocks.egress.berth.dev
 spec:
-  group: egress.srv6nat.io
+  group: egress.berth.dev
   names:
     kind: PortBlock
     listKind: PortBlockList

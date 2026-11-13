@@ -15,8 +15,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/srv6-nat/srv6-nat/internal/cni"
-	"github.com/srv6-nat/srv6-nat/internal/cniplugin"
+	"github.com/chdxD1/berth/internal/cni"
+	"github.com/chdxD1/berth/internal/cniplugin"
 )
 
 const prevRes = `{"cniVersion":"1.0.0","ips":[{"address":"10.244.1.5/24"},{"address":"fd00:10::5/64"}]}`
@@ -59,7 +59,7 @@ func newCNIEnv(t *testing.T, api client.Reader, objs ...client.Object) *cniEnv {
 func (ce *cniEnv) plugin(cmd, cid, name, uid, extra string) (int, string) {
 	var out bytes.Buffer
 	p := &cniplugin.Plugin{Stdout: &out}
-	conf := `{"cniVersion":"1.0.0","name":"kindnet","type":"srv6-nat","socket":"` + ce.sock + `","timeout":"3s"` + extra + `,"prevResult":` + prevRes + `}`
+	conf := `{"cniVersion":"1.0.0","name":"kindnet","type":"berth","socket":"` + ce.sock + `","timeout":"3s"` + extra + `,"prevResult":` + prevRes + `}`
 	rc := p.Run(cniplugin.Env{Command: cmd, ContainerID: cid, IfName: "eth0", Args: "K8S_POD_NAMESPACE=default;K8S_POD_NAME=" + name + ";K8S_POD_UID=" + uid}, []byte(conf))
 	return rc, out.String()
 }
@@ -156,7 +156,7 @@ func TestCNIGCRemovesStaleRegistrations(t *testing.T) {
 	_, _ = ce.reg.Add(cni.Registration{ContainerID: "stale", UID: "u2", Namespace: "default", Name: "b"})
 	var out bytes.Buffer
 	p := &cniplugin.Plugin{Stdout: &out}
-	conf := `{"cniVersion":"1.1.0","name":"kindnet","type":"srv6-nat","socket":"` + ce.sock + `","cni.dev/valid-attachments":[{"containerID":"keep","ifname":"eth0"}]}`
+	conf := `{"cniVersion":"1.1.0","name":"kindnet","type":"berth","socket":"` + ce.sock + `","cni.dev/valid-attachments":[{"containerID":"keep","ifname":"eth0"}]}`
 	if rc := p.Run(cniplugin.Env{Command: "GC"}, []byte(conf)); rc != 0 {
 		t.Fatal("GC")
 	}

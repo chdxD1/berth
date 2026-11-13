@@ -12,7 +12,7 @@ import (
 
 	"github.com/go-logr/logr"
 
-	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+	"github.com/chdxD1/berth/internal/dataplane"
 )
 
 // TestHoldNetnsIntegration runs onUnavailable: Hold against the real kernel:
@@ -22,10 +22,10 @@ import (
 // a scratch network namespace (it creates two more):
 //
 //	go test -c -o /tmp/agent.test ./internal/agent
-//	sudo ip netns add srv6h && sudo SRV6NAT_NETNS_TEST=1 ip netns exec srv6h /tmp/agent.test -test.run HoldNetns -test.v
+//	sudo ip netns add srv6h && sudo BERTH_NETNS_TEST=1 ip netns exec srv6h /tmp/agent.test -test.run HoldNetns -test.v
 func TestHoldNetnsIntegration(t *testing.T) {
-	if os.Getenv("SRV6NAT_NETNS_TEST") != "1" || os.Geteuid() != 0 {
-		t.Skip("set SRV6NAT_NETNS_TEST=1 and run as root in a scratch netns")
+	if os.Getenv("BERTH_NETNS_TEST") != "1" || os.Geteuid() != 0 {
+		t.Skip("set BERTH_NETNS_TEST=1 and run as root in a scratch netns")
 	}
 	sh := func(c string) string {
 		t.Helper()
@@ -203,7 +203,7 @@ else:
 			t.Errorf("exhausted Hold must not let anything out: %s", line)
 		}
 	}
-	counters := sh("nft list counters table inet srv6nat")
+	counters := sh("nft list counters table inet berth")
 	t.Logf("counters:\n%s", counters)
 	if !strings.Contains(counters, "hold_v4_h") {
 		t.Error("hold counter missing")

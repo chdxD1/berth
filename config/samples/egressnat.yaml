@@ -1,4 +1,4 @@
-apiVersion: egress.srv6nat.io/v1alpha1
+apiVersion: egress.berth.dev/v1alpha1
 kind: EgressNAT
 metadata:
   name: web-egress
@@ -8,7 +8,7 @@ spec:
     - fc00:f853:ccd:e793::200
   namespaceSelector:
     matchLabels:
-      srv6-nat/egress: web
+      berth/egress: web
   podSelector:
     matchLabels:
       app: web

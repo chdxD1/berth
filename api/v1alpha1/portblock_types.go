@@ -26,8 +26,8 @@ const (
 
 // Labels set on PortBlocks for convenient listing.
 const (
-	LabelEgressNAT = "egress.srv6nat.io/egressnat"
-	LabelNode      = "egress.srv6nat.io/node"
+	LabelEgressNAT = "egress.berth.dev/egressnat"
+	LabelNode      = "egress.berth.dev/node"
 )
 
 // PortBlockSpec describes one claimed block. It is immutable.

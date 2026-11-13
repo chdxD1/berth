@@ -1,7 +1,7 @@
 # CNI chain plugin
 
 The agent learns a pod's address from the API server only after the sandbox
-exists, and by then the pod may already be sending. The `srv6-nat` CNI plugin
+exists, and by then the pod may already be sending. The `berth` CNI plugin
 closes that window. It is chained after the main CNI. On ADD it hands the
 pod's identity and addresses to the node agent and waits until the agent has
 installed the nft rules that decide the pod's egress traffic. Only then does
@@ -20,15 +20,15 @@ with `onUnavailable`.
 
 ```
 kubelet -> containerd -> main CNI (kindnet ptp / calico / cilium-cni)   -> prevResult (IPs)
-                      -> srv6-nat (chained, last)                       -> POST /v1/cni on /run/srv6-nat/cni.sock
+                      -> berth (chained, last)                       -> POST /v1/cni on /run/berth/cni.sock
                                                                            agent: look the pod up, register its IPs,
                                                                            claim blocks, Apply, answer
                       <- prevResult unchanged
 ```
 
-The plugin is a small static binary (`cmd/srv6-nat-cni`, standard library
-only). The agent image ships it as `/usr/local/bin/srv6-nat-cni`, and the
-agent copies it into the host's CNI bin directory as `srv6-nat`.
+The plugin is a small static binary (`cmd/berth-cni`, standard library
+only). The agent image ships it as `/usr/local/bin/berth-cni`, and the
+agent copies it into the host's CNI bin directory as `berth`.
 
 - It implements CNI spec 0.3.0, 0.3.1, 0.4.0, 1.0.0 and 1.1.0: ADD, DEL,
   CHECK, VERSION, GC and STATUS.
@@ -69,7 +69,7 @@ agent copies it into the host's CNI bin directory as `srv6-nat`.
   report the node's network as not ready, which is far worse than gating
   individual pods.
 - **Agent restarts**: registrations are files under
-  `/run/srv6-nat/registrations/` (hostPath, tmpfs: cleared on reboot together
+  `/run/berth/registrations/` (hostPath, tmpfs: cleared on reboot together
   with every sandbox). A restarted agent reloads them before its first sync,
   so a running pod's address never drops out of the dataplane. Registrations
   of pods that are gone are garbage-collected: a tombstone after a minute, an
@@ -82,19 +82,19 @@ agent copies it into the host's CNI bin directory as `srv6-nat`.
 ## Plugin configuration
 
 ```json
-{"type": "srv6-nat", "socket": "/run/srv6-nat/cni.sock", "timeout": "10s", "failurePolicy": "Fail"}
+{"type": "berth", "socket": "/run/berth/cni.sock", "timeout": "10s", "failurePolicy": "Fail"}
 ```
 
 | key | default | meaning |
 |---|---|---|
-| `socket` | `/run/srv6-nat/cni.sock` | the agent's unix socket (hostPath `/run/srv6-nat`) |
+| `socket` | `/run/berth/cni.sock` | the agent's unix socket (hostPath `/run/berth`) |
 | `timeout` | `10s` | how long ADD/CHECK/DEL wait for the agent; a duration string or a number of seconds |
 | `failurePolicy` | `Fail` | `Fail`: if the agent is unreachable or does not answer in time, ADD fails (CNI error 11, "try again later"); kubelet retries, and the pod does not start unprotected. `Ignore`: the pod starts without the gate (logged). A refusal by a reachable agent (pod not found, UID mismatch, HTTP 4xx) fails with either policy (error 100). |
 
 ## Installation
 
 `--cni-chain` on the agent: `off` (default, nothing is installed), `native` or
-`auto`. Both modes need the DaemonSet's hostPath mounts (`/run/srv6-nat`,
+`auto`. Both modes need the DaemonSet's hostPath mounts (`/run/berth`,
 `/etc/cni/net.d` at `/host/etc/cni/net.d`, `/opt/cni/bin` at
 `/host/opt/cni/bin`), which `config/agent-daemonset.yaml` has. The agent is
 `hostNetwork` with `priorityClassName: system-node-critical`, so it never
@@ -109,10 +109,10 @@ depends on the plugin it serves.
 2. Take the active configuration: the lexicographically first `*.conf`,
    `*.conflist` or `*.json` in the conf dir, which is what containerd and
    CRI-O load.
-3. Make `{"type":"srv6-nat",...}` the last element of its `plugins` list. The
+3. Make `{"type":"berth",...}` the last element of its `plugins` list. The
    file is written next to the original under a hidden name and renamed over
    it, keeping its mode and owner. Everything else in the file is kept,
-   including key order. Other `srv6-nat` entries are removed. Nothing is
+   including key order. Other `berth` entries are removed. Nothing is
    written if the file is already right.
 4. Re-assert on every inotify event in the conf dir, and every 10 s. CNIs
    rewrite their conflist when their node agent restarts. inotify instances
@@ -130,10 +130,10 @@ depends on the plugin it serves.
 7. The agent never removes the entry on shutdown. A restarting agent must keep
    pods gated (and with `Fail` they wait for it).
 
-Every re-assert is logged (`chained srv6-nat into the CNI configuration`, with
+Every re-assert is logged (`chained berth into the CNI configuration`, with
 `sinceChangeMs`: the time from the filesystem event to our rename). It is also
-counted in `srv6nat_cni_chain_reasserts_total` and
-`srv6nat_cni_chain_gap_seconds`.
+counted in `berth_cni_chain_reasserts_total` and
+`berth_cni_chain_gap_seconds`.
 
 **The gap.** Between a CNI rewriting its conflist without our entry and our
 re-assert, the runtime may load the unchained file. A pod created in that
@@ -147,7 +147,7 @@ mode has no such window.
 
 `--cni-chain=native`: the agent only installs the binary, and the CNI's own
 configuration lists the plugin, so the CNI writes it itself every time.
-The agent logs a warning if the active conflist does not end with `srv6-nat`.
+The agent logs a warning if the active conflist does not end with `berth`.
 
 **Cilium** (tested with 1.20.4): Cilium rewrites its `05-cilium.conflist`
 within about a second of any foreign edit (observed: an appended plugin was
@@ -159,31 +159,31 @@ conflist (`write-cni-conf-when-ready`), so Cilium itself keeps our entry in
 place:
 
 ```sh
-kubectl -n kube-system create configmap srv6nat-cni-chain --from-literal=cni-config='{
+kubectl -n kube-system create configmap berth-cni-chain --from-literal=cni-config='{
   "cniVersion": "1.0.0", "name": "cilium",
   "plugins": [
     {"type": "cilium-cni", "enable-debug": false, "log-file": "/var/run/cilium/cilium-cni.log"},
-    {"type": "srv6-nat", "socket": "/run/srv6-nat/cni.sock", "timeout": "10s", "failurePolicy": "Fail"}
+    {"type": "berth", "socket": "/run/berth/cni.sock", "timeout": "10s", "failurePolicy": "Fail"}
   ]}'
-cilium install ... --set cni.configMap=srv6nat-cni-chain        # or helm: cni.configMap
+cilium install ... --set cni.configMap=berth-cni-chain        # or helm: cni.configMap
 ```
 
 Cilium reads the file at agent start, so a change of the ConfigMap needs a
 `rollout restart ds/cilium`. Keep the `cilium-cni` entry identical to what
 your Cilium version writes by default (check its conflist before switching).
 
-**Order matters:** install srv6-nat (the agent DaemonSet with
+**Order matters:** install berth (the agent DaemonSet with
 `--cni-chain=native`) first, let it copy the plugin binary to every node, and
 only then put the entry into Cilium's ConfigMap and restart Cilium. If Cilium
 writes the entry first, every pod start on the cluster fails ("failed to find
-plugin srv6-nat") until the agent has run. In one of two from-scratch e2e
+plugin berth") until the agent has run. In one of two from-scratch e2e
 installs that did it in this order, Cilium's endpoint regeneration kept
 failing for the churned sandboxes and `cilium status --wait` did not become
 ready within 10 minutes. The harness therefore installs Cilium with the
-ConfigMap holding the plain conflist, deploys srv6-nat, then switches the
+ConfigMap holding the plain conflist, deploys berth, then switches the
 ConfigMap (`cni_native_enable` in `hack/e2e/cni.sh`). For new nodes the same
 applies, and it is unavoidable: the node's Cilium may write the entry before
-the srv6-nat agent has started there, so pods on that node wait for it
+the berth agent has started there, so pods on that node wait for it
 (failurePolicy Fail).
 
 **Calico with the operator** (tested with v3.33.0, tigera-operator v1.44.0):
@@ -199,7 +199,7 @@ entry to its `plugins` list:
 
 ```json
       {"type": "portmap", "snat": true, "capabilities": {"portMappings": true}},
-      {"type": "srv6-nat", "socket": "/run/srv6-nat/cni.sock", "timeout": "10s", "failurePolicy": "Fail"}
+      {"type": "berth", "socket": "/run/berth/cni.sock", "timeout": "10s", "failurePolicy": "Fail"}
 ```
 
 **kindnet**: no way to configure extra plugins (kindnetd renders a fixed
@@ -207,10 +207,10 @@ template). Use auto mode.
 
 ### Removal
 
-`srv6-nat cleanup` (run on the node with hostNetwork and the host dirs
+`berth cleanup` (run on the node with hostNetwork and the host dirs
 visible, e.g. `--cni-conf-dir=/host/etc/cni/net.d
 --cni-bin-dir=/host/opt/cni/bin` in a privileged pod) removes the
-`srv6-nat` entry from every conflist in the conf dir, then the binary. The
+`berth` entry from every conflist in the conf dir, then the binary. The
 binary is kept if some configuration still references it (native mode:
 remove the entry from the CNI's own configuration first, otherwise every pod
 start fails with "plugin not found"). `--dataplane=false` touches only the
@@ -243,7 +243,7 @@ being created: [compatibility.md](compatibility.md#leak-protection-group-leak).
   egress' `onUnavailable` guard, and ADD still succeeds. A pod the informer
   does not have yet cannot be evaluated, so ADD fails and kubelet retries.
 - **Plugin binary missing** (auto/native before the agent ever ran on a new
-  node): the runtime fails the ADD ("failed to find plugin srv6-nat"). It
+  node): the runtime fails the ADD ("failed to find plugin berth"). It
   succeeds once the agent has started and copied the binary.
 
 ## Agent flags
@@ -253,9 +253,9 @@ being created: [compatibility.md](compatibility.md#leak-protection-group-leak).
 | `--cni-chain` | `off` | `off`, `native`, `auto` |
 | `--cni-conf-dir` | `/host/etc/cni/net.d` | host CNI conf dir as mounted |
 | `--cni-bin-dir` | `/host/opt/cni/bin` | host CNI bin dir as mounted |
-| `--cni-plugin-binary` | `/usr/local/bin/srv6-nat-cni` | the binary to install |
-| `--cni-socket` | `/run/srv6-nat/cni.sock` | where the agent listens (empty: no server) |
-| `--cni-entry-socket` | `/run/srv6-nat/cni.sock` | socket path written into the entry (auto) |
+| `--cni-plugin-binary` | `/usr/local/bin/berth-cni` | the binary to install |
+| `--cni-socket` | `/run/berth/cni.sock` | where the agent listens (empty: no server) |
+| `--cni-entry-socket` | `/run/berth/cni.sock` | socket path written into the entry (auto) |
 | `--cni-failure-policy` | `Fail` | written into the entry (auto) |
 | `--cni-timeout` | `10s` | written into the entry (auto) |
-| `--cni-state-dir` | `/run/srv6-nat/registrations` | persisted registrations |
+| `--cni-state-dir` | `/run/berth/registrations` | persisted registrations |

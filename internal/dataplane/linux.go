@@ -364,7 +364,7 @@ func (l *Linux) Usage(ctx context.Context, egressIP netip.Addr, r PortRange) (in
 }
 
 // Cleanup implements Dataplane: removes the nft table, every route / rule /
-// proxy entry with protocol RouteProto and every srv6nat-* device. Sysctls are
+// proxy entry with protocol RouteProto and every berth-* device. Sysctls are
 // left as they are.
 func (l *Linux) Cleanup(ctx context.Context) error {
 	l.mu.Lock()

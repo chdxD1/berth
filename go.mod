@@ -1,4 +1,4 @@
-module github.com/srv6-nat/srv6-nat
+module github.com/chdxD1/berth
 
 go 1.26.8
 

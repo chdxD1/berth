@@ -9,6 +9,6 @@ resources:
   - controller-deployment.yaml
   - metrics-services.yaml
 images:
-  - name: srv6-nat
-    newName: srv6-nat
+  - name: berth
+    newName: berth
     newTag: dev

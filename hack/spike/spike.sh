@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # SRv6 egress-NAT data-path spike.
 #
-# Builds (if absent) a 3-node dual-stack kind cluster "srv6nat", a "world"
+# Builds (if absent) a 3-node dual-stack kind cluster "berth", a "world"
 # container on the docker "kind" network, one client pod per worker, then
 # programs the data path by hand (nft + ip) and runs the 16-check matrix:
 #   {worker, worker2} x {IPv4, IPv6} x {tcp, udp, sctp, icmp}
 #
 # Roles:
-#   source nodes : srv6nat-worker (blocks 1024-1535 + 4096-4607), srv6nat-worker2 (1536-2047)
-#   gateway      : srv6nat-control-plane (proxy ARP/NDP for EIP, stateless steering, encap)
+#   source nodes : berth-worker (blocks 1024-1535 + 4096-4607), berth-worker2 (1536-2047)
+#   gateway      : berth-control-plane (proxy ARP/NDP for EIP, stateless steering, encap)
 #
 # Usage:
 #   ./spike.sh               # setup everything + run checks
@@ -21,12 +21,12 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HOME/.local/bin:$PATH"
-CLUSTER=srv6nat
+CLUSTER=berth
 KCFG="$HERE/.kubeconfig"
-IMAGE=srv6nat-tools:spike
-WORLD=srv6nat-world
-GW=srv6nat-control-plane
-WORKERS=(srv6nat-worker srv6nat-worker2)
+IMAGE=berth-tools:spike
+WORLD=berth-world
+GW=berth-control-plane
+WORKERS=(berth-worker berth-worker2)
 GW_MODE="${GW_MODE:-ip6tnl}"
 
 # Shared egress IPs: unused addresses of the docker "kind" network.
@@ -40,8 +40,8 @@ POD4=10.244.0.0/16;  SVC4=10.96.0.0/16
 POD6=fd00:10:244::/56; SVC6=fd00:10:96::/112
 
 # Per source node: index (-> SID, fwmark, route table) and port blocks.
-declare -A IDX=([srv6nat-worker]=1 [srv6nat-worker2]=2)
-declare -A BLOCKS=([srv6nat-worker]="1024-1535 4096-4607" [srv6nat-worker2]="1536-2047")
+declare -A IDX=([berth-worker]=1 [berth-worker2]=2)
+declare -A BLOCKS=([berth-worker]="1024-1535 4096-4607" [berth-worker2]="1536-2047")
 SID_PREFIX=fd5e:6e61:74          # /48 ULA, node i gets SID fd5e:6e61:74:<i>::1/128
 VRF_TABLE=4600                   # VRF table used by End.DT46 on source nodes
 sid()   { echo "$SID_PREFIX:$1::1"; }
@@ -74,7 +74,7 @@ ensure_image() {
     # --network host: apk inside the default bridge had no outbound connectivity on this host
     d build --network host -t "$IMAGE" "$HERE/image"
   fi
-  if ! nx "$GW" crictl images 2>/dev/null | grep "srv6nat-tools" >/dev/null; then
+  if ! nx "$GW" crictl images 2>/dev/null | grep "berth-tools" >/dev/null; then
     sudo env "PATH=$PATH" kind load docker-image "$IMAGE" --name "$CLUSTER"
   fi
 }
@@ -101,11 +101,11 @@ ensure_world() {
 
 ensure_pods() {
   for n in "${WORKERS[@]}"; do
-    local p="client-${n#srv6nat-}"
+    local p="client-${n#berth-}"
     kc apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
-metadata: {name: $p, labels: {app: srv6nat-client}}
+metadata: {name: $p, labels: {app: berth-client}}
 spec:
   nodeName: $n
   terminationGracePeriodSeconds: 0
@@ -113,11 +113,11 @@ spec:
   - {name: c, image: $IMAGE, imagePullPolicy: Never, command: [sleep, infinity]}
 EOF
   done
-  kc wait --for=condition=Ready pod -l app=srv6nat-client --timeout=120s >/dev/null
+  kc wait --for=condition=Ready pod -l app=berth-client --timeout=120s >/dev/null
 }
 
 podips() { # $1=node $2=4|6 -> selected pod IPs on that node, comma separated
-  kc get pods -l app=srv6nat-client -o json | jq -r --arg n "$1" --arg f "$2" '
+  kc get pods -l app=berth-client -o json | jq -r --arg n "$1" --arg f "$2" '
     [.items[] | select(.spec.nodeName==$n) | .status.podIPs[].ip
      | select(if $f=="6" then test(":") else (test(":")|not) end)] | join(", ")'
 }
@@ -135,18 +135,18 @@ apply_source_node() {
     set -e
     sysctl -qw net.vrf.strict_mode=1                 # required by End.DT46/DT4 vrftable
     sysctl -qw net.ipv6.conf.all.seg6_enabled=1 net.ipv6.conf.eth0.seg6_enabled=1
-    ip link show srv6nat-vrf >/dev/null 2>&1 || ip link add srv6nat-vrf type vrf table $VRF_TABLE
-    ip link set srv6nat-vrf up
+    ip link show berth-vrf >/dev/null 2>&1 || ip link add berth-vrf type vrf table $VRF_TABLE
+    ip link set berth-vrf up
     # IPv4 rp_filter: a VRF without an IPv4 address fails __fib_validate_source (no_addr ->
     # last_resort -> e_rpf) unless rp_filter is 0 on all+dev; an address + loose mode avoids
     # touching conf.all.
-    ip -4 addr replace 127.0.0.1/8 dev srv6nat-vrf
-    sysctl -qw net.ipv4.conf.srv6nat-vrf.rp_filter=2
-    ip -6 route replace $s/128 encap seg6local action End.DT46 vrftable $VRF_TABLE dev srv6nat-vrf
-    # decapsulated packets show iif=srv6nat-vrf; after conntrack de-NAT their dst is a pod IP that
+    ip -4 addr replace 127.0.0.1/8 dev berth-vrf
+    sysctl -qw net.ipv4.conf.berth-vrf.rp_filter=2
+    ip -6 route replace $s/128 encap seg6local action End.DT46 vrftable $VRF_TABLE dev berth-vrf
+    # decapsulated packets show iif=berth-vrf; after conntrack de-NAT their dst is a pod IP that
     # lives in the main table -> look up main before the l3mdev rule (pref 1000)
-    ip -4 rule show pref 900 | grep -q . || ip -4 rule add pref 900 iif srv6nat-vrf lookup main
-    ip -6 rule show pref 900 | grep -q . || ip -6 rule add pref 900 iif srv6nat-vrf lookup main
+    ip -4 rule show pref 900 | grep -q . || ip -4 rule add pref 900 iif berth-vrf lookup main
+    ip -6 rule show pref 900 | grep -q . || ip -6 rule add pref 900 iif berth-vrf lookup main
   "
 
   # --- egress SNAT to EIP with the node's port block(s)
@@ -170,9 +170,9 @@ apply_source_node() {
   fi
 
   nftf "$n" <<EOF
-table inet srv6nat
-delete table inet srv6nat
-table inet srv6nat {
+table inet berth
+delete table inet berth
+table inet berth {
   set egress_pods4 { type ipv4_addr; elements = { $p4 } }
   set egress_pods6 { type ipv6_addr; elements = { $p6 } }
   # never NAT towards the cluster itself; "world" shares the node subnet, so only node IPs are excluded
@@ -204,24 +204,24 @@ apply_gateway() {
   nsh "$GW" "
     set -e
     # attract EIP on the L2 without owning it
-    ip link show srv6nat-eip >/dev/null 2>&1 || ip link add srv6nat-eip type dummy
-    ip link set srv6nat-eip up
-    ip -4 route replace $EIP4/32 dev srv6nat-eip     # proxy ARP only answers if route leaves via another dev
-    ip -6 route replace $EIP6/128 dev srv6nat-eip    # not needed for proxy NDP, but sinks unsteered packets
+    ip link show berth-eip >/dev/null 2>&1 || ip link add berth-eip type dummy
+    ip link set berth-eip up
+    ip -4 route replace $EIP4/32 dev berth-eip     # proxy ARP only answers if route leaves via another dev
+    ip -6 route replace $EIP6/128 dev berth-eip    # not needed for proxy NDP, but sinks unsteered packets
     ip -4 neigh replace proxy $EIP4 dev eth0
     sysctl -qw net.ipv6.conf.eth0.proxy_ndp=1
     ip -6 neigh replace proxy $EIP6 dev eth0
     sysctl -qw net.ipv4.neigh.eth0.proxy_delay=0 net.ipv6.neigh.eth0.proxy_delay=0
     sysctl -qw net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.eth0.send_redirects=0
-    ip link show srv6nat-tnl >/dev/null 2>&1 || ip link add srv6nat-tnl type ip6tnl mode any external
-    ip link set srv6nat-tnl mtu 1460 up             # external ip6tnl adds no encap-limit option: 1500-40
+    ip link show berth-tnl >/dev/null 2>&1 || ip link add berth-tnl type ip6tnl mode any external
+    ip link set berth-tnl mtu 1460 up             # external ip6tnl adds no encap-limit option: 1500-40
     ip6tables -D FORWARD -m mark --mark 0x100/0xff00 -j ACCEPT 2>/dev/null || true
   "
 
   nftf "$GW" <<EOF
-table inet srv6nat
-delete table inet srv6nat
-table inet srv6nat {
+table inet berth
+delete table inet berth
+table inet berth {
   map blk_l4   { typeof th dport : meta mark; flags interval; elements = { ${l4%, } } }
   # icmp id is a plain integer, not inet_service -> separate typeof map (also used for icmpv6 id)
   map blk_echo { typeof icmp id  : meta mark; flags interval; elements = { ${l4%, } } }
@@ -255,7 +255,7 @@ EOF
     s=$(sid "$i"); t=$(table "$i"); m=$(mark "$i"); nh=$(ip6of "$n")
     local enc
     case $GW_MODE in
-      ip6tnl)  enc="encap ip6 dst $s hoplimit 64 dev srv6nat-tnl" ;;
+      ip6tnl)  enc="encap ip6 dst $s hoplimit 64 dev berth-tnl" ;;
       seg6)    enc="encap seg6 mode encap segs $s dev eth0" ;;
       seg6red) enc="encap seg6 mode encap.red segs $s dev eth0" ;;
       *) echo "bad GW_MODE"; exit 1 ;;
@@ -284,12 +284,12 @@ dataplane() {
 
 # --------------------------------------------------------------- checks ----
 canon() { python3 -c 'import ipaddress,sys; print(ipaddress.ip_address(sys.argv[1]))' "$1" 2>/dev/null || echo "$1"; }
-sid_rx() { nx "$1" nft list counter inet srv6nat sid_rx | awk '/packets/{print $2}'; }
+sid_rx() { nx "$1" nft list counter inet berth sid_rx | awk '/packets/{print $2}'; }
 in_blocks() { local p=$1 b; for b in $2; do (( p >= ${b%-*} && p <= ${b#*-} )) && return 0; done; return 1; }
 
 PASS=0; FAIL=0
 check() { # node fam proto
-  local n=$1 f=$2 proto=$3 pod="client-${1#srv6nat-}" eip dst out addr port before after why=""
+  local n=$1 f=$2 proto=$3 pod="client-${1#berth-}" eip dst out addr port before after why=""
   if [ "$f" = 4 ]; then eip=$EIP4; dst=$WORLD4; else eip=$EIP6; dst="[$WORLD6]"; fi
   before=$(sid_rx "$n")
   case $proto in
@@ -324,7 +324,7 @@ check() { # node fam proto
 }
 
 extra() { # not part of the 16: ICMP-error steering (port unreachable) and a 300 kB bulk download
-  local n=$1 f=$2 pod="client-${1#srv6nat-}" dst out bytes
+  local n=$1 f=$2 pod="client-${1#berth-}" dst out bytes
   if [ "$f" = 4 ]; then dst=$WORLD4; else dst="[$WORLD6]"; fi
   out=$(kc exec "$pod" -- sh -c "(echo a; sleep 1; echo b; sleep 2) | timeout 6 socat -T3 - UDP$f:$dst:9999" 2>&1 || true)
   if echo "$out" | grep -q "Connection refused"; then echo "EXTRA PASS $n v$f icmp-error: port-unreachable steered back (ECONNREFUSED in pod)"
@@ -341,7 +341,7 @@ checks() {
   echo "world PMTU towards EIP: v4 $(nx "$WORLD" ip -4 route get "$EIP4" | grep -o 'mtu [0-9]*' || echo none), v6 $(nx "$WORLD" ip -6 route get "$EIP6" | grep -o 'mtu [0-9]*' || echo none)"
   local gwmac; gwmac=$(nx "$GW" cat /sys/class/net/eth0/address)
   echo "world neigh: $(nx "$WORLD" ip neigh show "$EIP4" | head -1) | $(nx "$WORLD" ip -6 neigh show "$EIP6" | head -1)  (gateway eth0 = $gwmac)"
-  echo "gateway notrack counters: $(nx "$GW" nft list chain inet srv6nat steer | grep -o 'packets [0-9]*' | xargs)"
+  echo "gateway notrack counters: $(nx "$GW" nft list chain inet berth steer | grep -o 'packets [0-9]*' | xargs)"
   echo "RESULT: $PASS PASS / $FAIL FAIL"
   [ "$FAIL" -eq 0 ]
 }

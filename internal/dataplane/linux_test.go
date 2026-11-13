@@ -88,24 +88,24 @@ func TestParsers(t *testing.T) {
 	if err != nil || len(links) != 2 || links[1].Name != "eth0" || !links[1].Up || links[1].MTU != 1500 || len(links[1].Addrs) != 3 || links[1].Kind != "veth" {
 		t.Fatalf("links %+v %v", links, err)
 	}
-	vrf, _ := ParseLinks(`[{"ifname":"srv6nat-vrf","flags":["NOARP","MASTER"],"mtu":65575,"linkinfo":{"info_kind":"vrf","info_data":{"table":4600}},"addr_info":[]}]`)
+	vrf, _ := ParseLinks(`[{"ifname":"berth-vrf","flags":["NOARP","MASTER"],"mtu":65575,"linkinfo":{"info_kind":"vrf","info_data":{"table":4600}},"addr_info":[]}]`)
 	if vrf[0].Kind != "vrf" || vrf[0].Table != 4600 || vrf[0].Up {
 		t.Fatalf("vrf %+v", vrf)
 	}
 	// Exact iproute2 6.1 output (its -j form repeats "dst" for the encap destination).
-	rs, err := ParseRoutes(4, "default  encap ip6 id 0 src :: dst fd5e:6e61:74::3 hoplimit 64 tc 0 dev srv6nat-tnl table 21463 scope link \n172.18.255.235 dev srv6nat-eip scope link \n")
+	rs, err := ParseRoutes(4, "default  encap ip6 id 0 src :: dst fd5e:6e61:74::3 hoplimit 64 tc 0 dev berth-tnl table 21463 scope link \n172.18.255.235 dev berth-eip scope link \n")
 	if err != nil || len(rs) != 2 || rs[0].Key() != "4/21463/0.0.0.0/0" || rs[1].Key() != "4/254/172.18.255.235/32" {
 		t.Fatalf("routes %+v %v", rs, err)
 	}
-	rs6, err := ParseRoutes(6, "fd5e:6e61:74::4  encap seg6local action End.DT46 vrftable 4600 dev srv6nat-vrf metric 1024 pref medium\n"+
+	rs6, err := ParseRoutes(6, "fd5e:6e61:74::4  encap seg6local action End.DT46 vrftable 4600 dev berth-vrf metric 1024 pref medium\n"+
 		"fd5e:6e61:74::3 via fc00:f853:ccd:e793::3 dev eth0 metric 1024 pref medium\n"+
-		"default  encap ip6 id 0 src :: dst fd5e:6e61:74::3 hoplimit 64 tc 0 dev srv6nat-tnl table 21463 metric 1024 pref medium\n"+
+		"default  encap ip6 id 0 src :: dst fd5e:6e61:74::3 hoplimit 64 tc 0 dev berth-tnl table 21463 metric 1024 pref medium\n"+
 		"unicast 10::/64 dev x table main\n")
 	if err != nil || len(rs6) != 4 || rs6[0].Key() != "6/254/fd5e:6e61:74::4/128" || rs6[2].Key() != "6/21463/::/0" || rs6[3].Key() != "6/254/10::/64" {
 		t.Fatalf("routes6 %+v %v", rs6, err)
 	}
 	rules, err := ParseRules(4, `[{"priority":0,"src":"all","table":"local"},{"priority":100,"src":"all","fwmark":"0x95","fwmask":"0xff","table":"21397","protocol":"83"},
-		{"priority":900,"src":"all","iif":"srv6nat-vrf","table":"main","protocol":"83"},{"priority":1000,"src":"all","table":"main","l3mdev":null,"protocol":"kernel"}]`)
+		{"priority":900,"src":"all","iif":"berth-vrf","table":"main","protocol":"83"},{"priority":1000,"src":"all","table":"main","l3mdev":null,"protocol":"kernel"}]`)
 	if err != nil || len(rules) != 2 {
 		t.Fatalf("rules %+v %v", rules, err)
 	}
@@ -195,19 +195,19 @@ func TestApplyFreshGatewaySource(t *testing.T) {
 	}
 	got := strings.Join(fs.cmds, "\n")
 	for _, want := range []string{
-		"ip link add srv6nat-vrf type vrf table 4600",
-		"ip link set srv6nat-vrf up",
-		"ip addr replace 127.0.0.1/8 dev srv6nat-vrf",
-		"ip link add srv6nat-eip type dummy",
-		"ip link add srv6nat-tnl type ip6tnl mode any external",
-		"ip link set srv6nat-tnl mtu 1460 up",
+		"ip link add berth-vrf type vrf table 4600",
+		"ip link set berth-vrf up",
+		"ip addr replace 127.0.0.1/8 dev berth-vrf",
+		"ip link add berth-eip type dummy",
+		"ip link add berth-tnl type ip6tnl mode any external",
+		"ip link set berth-tnl mtu 1460 up",
 		"sysctl net/vrf/strict_mode=1",
 		"sysctl net/ipv6/conf/eth0/proxy_ndp=1",
-		"ip -6 route replace fd5e:6e61:74::242:ac12:4/128 encap seg6local action End.DT46 vrftable 4600 dev srv6nat-vrf table 254 proto 83",
-		"ip -4 route replace 172.18.200.1/32 dev srv6nat-eip table 254 proto 83",
-		"ip -4 route replace 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev srv6nat-tnl table 21397 proto 83",
+		"ip -6 route replace fd5e:6e61:74::242:ac12:4/128 encap seg6local action End.DT46 vrftable 4600 dev berth-vrf table 254 proto 83",
+		"ip -4 route replace 172.18.200.1/32 dev berth-eip table 254 proto 83",
+		"ip -4 route replace 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev berth-tnl table 21397 proto 83",
 		"ip -6 route replace fd5e:6e61:74::242:ac12:3/128 via fc00:f853:ccd:e793::3 table 254 proto 83",
-		"ip -4 rule add pref 900 iif srv6nat-vrf lookup 254 protocol 83",
+		"ip -4 rule add pref 900 iif berth-vrf lookup 254 protocol 83",
 		"ip -6 rule add pref 100 fwmark 0xd4/0xff lookup 21460 protocol 83",
 		"ip -4 neigh add proxy 172.18.200.1 dev eth0 protocol 83",
 		"ip -6 neigh add proxy fc00:f853:ccd:e793::c8:1 dev eth0 protocol 83",
@@ -219,7 +219,7 @@ func TestApplyFreshGatewaySource(t *testing.T) {
 	}
 	// Links come before sysctls (per-device keys), which come before routes; nft after the ip objects.
 	idx := func(s string) int { return strings.Index(got, s) }
-	if !(idx("ip link add srv6nat-vrf") < idx("sysctl net/ipv4/conf/srv6nat-vrf/rp_filter=2") &&
+	if !(idx("ip link add berth-vrf") < idx("sysctl net/ipv4/conf/berth-vrf/rp_filter=2") &&
 		idx("sysctl net/vrf/strict_mode=1") < idx("End.DT46") && idx("neigh add proxy") < idx("nft -f -")) {
 		t.Fatalf("order:\n%s", got)
 	}
@@ -289,7 +289,7 @@ func existingFor(fs *fakeSystem, d Desired, nftListing string) {
 	fs.outputs["ip -6 -j rule show"] = arr(ru6)
 	fs.outputs["ip -4 -j neigh show proxy"] = arr(p4)
 	fs.outputs["ip -6 -j neigh show proxy"] = arr(p6)
-	fs.outputs["nft -s list table inet srv6nat"] = nftListing
+	fs.outputs["nft -s list table inet berth"] = nftListing
 }
 
 func hex(v uint32) string {
@@ -328,7 +328,7 @@ func TestApplyIsIdempotentAndKeepsTable(t *testing.T) {
 	}
 	// Drift of the kernel table triggers a reload.
 	fs.cmds = nil
-	fs.outputs["nft -s list table inet srv6nat"] = "SOMETHING ELSE"
+	fs.outputs["nft -s list table inet berth"] = "SOMETHING ELSE"
 	if err := l.Apply(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestApplyIsIdempotentAndKeepsTable(t *testing.T) {
 // reloading it (counters survive), and replaces a different one.
 func TestApplyAdoptsIdenticalTableAfterRestart(t *testing.T) {
 	st := stateGatewaySource()
-	adopt := "unshare --net -- sh -c nft -f - && nft -s list table inet srv6nat"
+	adopt := "unshare --net -- sh -c nft -f - && nft -s list table inet berth"
 	for _, tc := range []struct {
 		name, canon string
 		reload      bool
@@ -388,21 +388,21 @@ func TestApplyRemovesStaleGatewayState(t *testing.T) {
 		"ip -4 route del 0.0.0.0/0 table 21397 proto 83",
 		"ip -6 route del fd5e:6e61:74::242:ac12:2/128 table 254 proto 83",
 		"ip -4 route del 172.18.200.1/32 table 254 proto 83",
-		"ip link del srv6nat-eip",
-		"ip link del srv6nat-tnl",
+		"ip link del berth-eip",
+		"ip link del berth-tnl",
 		"nft -f -",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
 		}
 	}
-	for _, keep := range []string{"del srv6nat-vrf", "End.DT46 vrftable 4600 dev srv6nat-vrf table 254 proto 83\nip -4 route del", "rule del pref 900"} {
+	for _, keep := range []string{"del berth-vrf", "End.DT46 vrftable 4600 dev berth-vrf table 254 proto 83\nip -4 route del", "rule del pref 900"} {
 		if strings.Contains(got, keep) {
 			t.Errorf("must keep source role, found %q", keep)
 		}
 	}
 	// Proxies are withdrawn before the routes / devices go away.
-	if strings.Index(got, "neigh del proxy") > strings.Index(got, "ip link del srv6nat-eip") {
+	if strings.Index(got, "neigh del proxy") > strings.Index(got, "ip link del berth-eip") {
 		t.Fatal("order")
 	}
 }
@@ -414,7 +414,7 @@ func TestApplyEmptyDeletesTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := strings.Join(fs.cmds, "\n")
-	for _, want := range []string{"nft delete table inet srv6nat", "ip link del srv6nat-vrf", "ip -4 rule del pref 900 iif srv6nat-vrf lookup 254 protocol 83",
+	for _, want := range []string{"nft delete table inet berth", "ip link del berth-vrf", "ip -4 rule del pref 900 iif berth-vrf lookup 254 protocol 83",
 		"ip -6 route del fd5e:6e61:74::242:ac12:2/128 table 254 proto 83"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
@@ -432,7 +432,7 @@ func TestApplyRecreatesWrongLink(t *testing.T) {
 	for _, c := range p.Links {
 		got = append(got, c.String())
 	}
-	if strings.Join(got, "|") != "ip link del srv6nat-vrf|ip link add srv6nat-vrf type vrf table 4600|ip link set srv6nat-vrf up|ip addr replace 127.0.0.1/8 dev srv6nat-vrf" {
+	if strings.Join(got, "|") != "ip link del berth-vrf|ip link add berth-vrf type vrf table 4600|ip link set berth-vrf up|ip addr replace 127.0.0.1/8 dev berth-vrf" {
 		t.Fatalf("got %v", got)
 	}
 }
@@ -445,7 +445,7 @@ func TestCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := strings.Join(fs.cmds, "\n")
-	for _, want := range []string{"nft delete table inet srv6nat", "ip link del srv6nat-vrf", "ip link del srv6nat-eip", "ip link del srv6nat-tnl",
+	for _, want := range []string{"nft delete table inet berth", "ip link del berth-vrf", "ip link del berth-eip", "ip link del berth-tnl",
 		"ip -4 neigh del proxy 172.18.200.1 dev eth0", "ip -6 rule del pref 100 fwmark 0x95/0xff lookup 21397 protocol 83", "ip -6 route del ::/0 table 21460 proto 83"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
@@ -459,10 +459,10 @@ func TestCleanup(t *testing.T) {
 // TestNetnsIntegration runs Apply / Cleanup against the real kernel. It must
 // run as root inside a throwaway network namespace:
 //
-//	sudo ip netns add srv6t && sudo SRV6NAT_NETNS_TEST=1 ip netns exec srv6t ./dataplane.test -test.run NetnsIntegration -test.v
+//	sudo ip netns add srv6t && sudo BERTH_NETNS_TEST=1 ip netns exec srv6t ./dataplane.test -test.run NetnsIntegration -test.v
 func TestNetnsIntegration(t *testing.T) {
-	if os.Getenv("SRV6NAT_NETNS_TEST") != "1" || os.Geteuid() != 0 {
-		t.Skip("set SRV6NAT_NETNS_TEST=1 and run as root in a scratch netns")
+	if os.Getenv("BERTH_NETNS_TEST") != "1" || os.Geteuid() != 0 {
+		t.Skip("set BERTH_NETNS_TEST=1 and run as root in a scratch netns")
 	}
 	sh := func(c string) string {
 		out, err := exec.Command("sh", "-c", c).CombinedOutput()
@@ -485,22 +485,22 @@ func TestNetnsIntegration(t *testing.T) {
 			t.Fatalf("apply %d: %v", i, err)
 		}
 		// in place: the table (and its base chains' hooks) is never re-created
-		h := strings.SplitN(sh("nft -a list table inet srv6nat | head -1"), "\n", 2)[0]
+		h := strings.SplitN(sh("nft -a list table inet berth | head -1"), "\n", 2)[0]
 		if handle == "" {
 			handle = h
 		} else if h != handle {
 			t.Fatalf("apply %d re-created the table: %q -> %q", i, handle, h)
 		}
-		if want := render(t, s).NFT; !strings.Contains(sh("nft -s list table inet srv6nat"), "chain guard {") || want == "" {
+		if want := render(t, s).NFT; !strings.Contains(sh("nft -s list table inet berth"), "chain guard {") || want == "" {
 			t.Fatalf("apply %d: no guard chain", i)
 		}
-		cmp := exec.Command("unshare", "--net", "--", "sh", "-c", "nft -f - && nft -s list table inet srv6nat")
+		cmp := exec.Command("unshare", "--net", "--", "sh", "-c", "nft -f - && nft -s list table inet berth")
 		cmp.Stdin = strings.NewReader(render(t, s).NFT)
 		fresh, err := cmp.Output()
 		if err != nil {
 			t.Fatalf("fresh load %d: %v", i, err)
 		}
-		if got := sh("nft -s list table inet srv6nat"); canonicalListing(got) != canonicalListing(string(fresh)) {
+		if got := sh("nft -s list table inet berth"); canonicalListing(got) != canonicalListing(string(fresh)) {
 			t.Fatalf("apply %d: in-place result differs from a fresh load:\n%s\n---\n%s", i, got, fresh)
 		}
 		// A second Apply must find nothing to change but route replaces.
@@ -516,9 +516,9 @@ func TestNetnsIntegration(t *testing.T) {
 			}
 		}
 		// drift (a stray element) must be repaired by the next in-place update
-		sh("nft add element inet srv6nat g0_v4_pods '{ 10.244.9.9 }' 2>/dev/null; true")
+		sh("nft add element inet berth g0_v4_pods '{ 10.244.9.9 }' 2>/dev/null; true")
 	}
-	out := sh("ip -6 route show proto 83; ip rule show; ip neigh show proxy; ip -6 neigh show proxy; ip -d link show srv6nat-tnl; nft list table inet srv6nat")
+	out := sh("ip -6 route show proto 83; ip rule show; ip neigh show proxy; ip -6 neigh show proxy; ip -d link show berth-tnl; nft list table inet berth")
 	for _, want := range []string{"End.DT46 vrftable 4600", "fwmark 0xd4/0xff lookup 21460", "172.18.200.1 dev eth0", "fc00:f853:ccd:e793::c8:1 dev eth0", "ip6tnl external any", "mtu 1460", "to_n149"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
@@ -527,7 +527,7 @@ func TestNetnsIntegration(t *testing.T) {
 	if err := l.Cleanup(ctx); err != nil {
 		t.Fatal(err)
 	}
-	left := sh("ip route show table all proto 83; ip -6 route show table all proto 83; ip rule show | grep 'proto 83' || true; ip neigh show proxy; ip -6 neigh show proxy; ip link show | grep srv6nat || true; nft list tables")
+	left := sh("ip route show table all proto 83; ip -6 route show table all proto 83; ip rule show | grep 'proto 83' || true; ip neigh show proxy; ip -6 neigh show proxy; ip link show | grep berth || true; nft list tables")
 	if strings.TrimSpace(left) != "" {
 		t.Fatalf("leftovers after cleanup:\n%s", left)
 	}

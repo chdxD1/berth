@@ -24,13 +24,13 @@ For a packet from pod P to destination D:
    - The same prefix in both lists: the destination wins.
 3. Among the candidates the longest matched destination prefix wins. A tie goes
    to the lexicographically smallest EgressNAT name.
-4. No candidate: no NAT by srv6-nat. The packet follows the CNI's normal
+4. No candidate: no NAT by berth. The packet follows the CNI's normal
    behaviour (typically masquerade to the node IP).
 
 The winning egress has to be able to NAT on this node (an active port block).
 If it is not, its `onUnavailable` decides ([leak-protection.md](leak-protection.md)):
 `Drop` (default) drops new flows to D on the node, `Hold` queues them until a
-block is applied, `Allow` lets D fall through to "no NAT by srv6-nat". In no
+block is applied, `Allow` lets D fall through to "no NAT by berth". In no
 case does D fall back to a less specific egress, so traffic never leaves with
 the address of an egress that the more specific rule excluded it from.
 
@@ -55,7 +55,7 @@ network itself uses private addresses, as the kind docker subnets in the e2e sui
 **Per-destination egress IPs.** Egress `a` has `destinations: [192.0.2.0/24]`,
 egress `b` has `destinations: [198.51.100.0/24]`, and both select the same pod:
 traffic to 192.0.2.x leaves with a's address and ports from a's blocks, traffic
-to 198.51.100.x with b's, everything else is not NATed by srv6-nat.
+to 198.51.100.x with b's, everything else is not NATed by berth.
 
 **Longest prefix and ties.** `a: [192.0.2.0/24]`, `b: [192.0.2.7/32]`: D = 192.0.2.7
 uses b, the rest of the /24 uses a. If both list exactly `192.0.2.0/24`, the

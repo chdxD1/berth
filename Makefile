@@ -1,7 +1,7 @@
 export CGO_ENABLED ?= 0
 
 CONTROLLER_GEN ?= go run sigs.k8s.io/controller-tools/cmd/controller-gen@latest
-IMG ?= srv6-nat:dev
+IMG ?= berth:dev
 
 .PHONY: all generate manifests build test vet docker-build clean
 all: generate manifests build test
@@ -13,8 +13,8 @@ manifests:
 	$(CONTROLLER_GEN) crd paths=./api/... output:crd:artifacts:config=config/crd
 
 build:
-	CGO_ENABLED=0 go build -o bin/srv6-nat ./cmd/srv6-nat
-	CGO_ENABLED=0 go build -o bin/srv6-nat-cni ./cmd/srv6-nat-cni
+	CGO_ENABLED=0 go build -o bin/berth ./cmd/berth
+	CGO_ENABLED=0 go build -o bin/berth-cni ./cmd/berth-cni
 	go build ./...
 
 vet:

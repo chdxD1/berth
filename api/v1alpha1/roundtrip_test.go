@@ -42,8 +42,8 @@ func TestAPIRoundTrip(t *testing.T) {
 			Spec: EgressNATSpec{
 				EgressIPs:           []string{"192.0.2.77"},
 				PodSelector:         metav1.LabelSelector{MatchLabels: map[string]string{"never": "matches"}},
-				GatewayNodeSelector: map[string]string{"srv6nat.io/roundtrip-none": "true"}, // no node: nothing gets programmed
-				PortRange:           PortRange{Min: 1024, Max: 65535},                       // not omitempty: the schema minimum rejects 0
+				GatewayNodeSelector: map[string]string{"berth.dev/roundtrip-none": "true"}, // no node: nothing gets programmed
+				PortRange:           PortRange{Min: 1024, Max: 65535},                      // not omitempty: the schema minimum rejects 0
 				BlockSize:           512,
 				BypassCIDRs:         byp,
 			},

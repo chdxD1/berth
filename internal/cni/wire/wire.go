@@ -1,10 +1,10 @@
-// Package wire is the protocol between the srv6-nat CNI plugin and the node
+// Package wire is the protocol between the berth CNI plugin and the node
 // agent: JSON over HTTP on a unix socket. Standard library only, so the
 // plugin binary stays small.
 package wire
 
-// DefaultSocket is where the agent listens (hostPath /run/srv6-nat).
-const DefaultSocket = "/run/srv6-nat/cni.sock"
+// DefaultSocket is where the agent listens (hostPath /run/berth).
+const DefaultSocket = "/run/berth/cni.sock"
 
 // Path is the single endpoint (POST).
 const Path = "/v1/cni"

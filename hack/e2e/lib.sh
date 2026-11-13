@@ -5,17 +5,17 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 export PATH="$HOME/.local/bin:$PATH"
 
-CLUSTER="${CLUSTER:-srv6nat}"
+CLUSTER="${CLUSTER:-berth}"
 CNI="${CNI:-kindnet}"
 KCFG="$HERE/.kubeconfig"
-IMG="${IMG:-srv6-nat:dev}"
-TOOLS_IMAGE="${TOOLS_IMAGE:-srv6nat-tools:e2e}"
-WORLD="${WORLD:-srv6nat-e2e-world}"
-NS=srv6nat-e2e          # namespace of the test pods
+IMG="${IMG:-berth:dev}"
+TOOLS_IMAGE="${TOOLS_IMAGE:-berth-tools:e2e}"
+WORLD="${WORLD:-berth-e2e-world}"
+NS=berth-e2e          # namespace of the test pods
 EGRESS=e2e              # EgressNAT name
-GW_LABEL=srv6nat.io/gateway
-DISABLE_LABEL=srv6nat.io/agent-disabled
-SYS_NS=srv6-nat-system
+GW_LABEL=berth.dev/gateway
+DISABLE_LABEL=berth.dev/agent-disabled
+SYS_NS=berth-system
 BLOCK_SIZE=64
 BULK_BYTES=500000
 
@@ -66,7 +66,7 @@ check() {
 agent_errors() { # [node]
   local sel=() p total=0 c
   [ -n "${1:-}" ] && sel=(--field-selector "spec.nodeName=$1")
-  for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=srv6-nat-agent "${sel[@]}" -o name); do
+  for p in $(kc -n "$SYS_NS" get pods -l app.kubernetes.io/name=berth-agent "${sel[@]}" -o name); do
     c=$(kc -n "$SYS_NS" logs "$p" 2>/dev/null | grep -c '"level":"error"')
     total=$((total + c))
   done
@@ -174,7 +174,7 @@ has_blocks() { [ "$(block_count "$1" IPv4)" -ge 1 ] && [ "$(block_count "$1" IPv
 total_blocks() { kc get portblocks -o json | jq '.items|length'; }
 in_blocks() { local p=$1 b; for b in $2; do (( p >= ${b%-*} && p <= ${b#*-} )) && return 0; done; return 1; }
 gateway_node() { kc get egressnat "$EGRESS" -o jsonpath='{.status.gatewayNode}'; }   # EGRESS=<name> overrides
-sid_rx() { nx "$1" nft list counter inet srv6nat sid_rx 2>/dev/null | awk '/packets/{print $2}' | head -1 | grep . || echo 0; }
+sid_rx() { nx "$1" nft list counter inet berth sid_rx 2>/dev/null | awk '/packets/{print $2}' | head -1 | grep . || echo 0; }
 
 # no two blocks of the same egress/family overlap (across all nodes)
 no_overlaps() {
@@ -194,7 +194,7 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: $name
-  labels: {srv6nat-e2e: $role}
+  labels: {berth-e2e: $role}
 spec:
   nodeName: $node
   # the pause container becomes PID 1 and reaps orphans (test scripts start
