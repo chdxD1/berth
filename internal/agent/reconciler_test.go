@@ -636,3 +636,67 @@ func TestDestinationEditsDoNotTouchBlocks(t *testing.T) {
 		t.Fatalf("invalid spec: state %+v blocks %d", e.state(), len(e.blocks()))
 	}
 }
+
+// Announce mode Service: no election; an eligible node steers every family
+// whose egress IP the load-balancer implementation assigned (and nothing
+// else), keeps steering for SteerGrace after it stops being eligible, and
+// clears a gatewayNode left over from Builtin mode.
+func TestServiceModeSteering(t *testing.T) {
+	remote := &egressv1.PortBlock{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-v4-2048"},
+		Spec: egressv1.PortBlockSpec{EgressNAT: "web", Family: egressv1.FamilyIPv4, EgressIP: "172.18.0.200",
+			Start: 2048, End: 2559, NodeName: "n2", NodeSID: "fd5e:6e61:74::2", NodeAddress: "fc00::2"},
+	}
+	eg := egress("web", "172.18.0.200", "fc00:f853:ccd:e793::200")
+	eg.Spec.GatewayNodeSelector = map[string]string{"gw": "true"}
+	eg.Spec.Announce = &egressv1.Announce{Mode: egressv1.AnnounceService}
+	eg.Status.GatewayNode = "n1" // left over from Builtin
+	eg.Status.LoadBalancer = &egressv1.LoadBalancerStatus{Service: "berth-system/berth-web", IngressIPs: []string{"172.18.0.200", "172.18.0.99"}}
+	objs := baseObjs()
+	objs[2] = eg
+	e := newEnv(t, append(objs, remote)...)
+	e.el.leader["web"] = true // must be ignored
+	e.sync()
+	if len(e.el.wanted) != 0 {
+		t.Fatalf("Service mode must not take part in the election: %v", e.el.wanted)
+	}
+	st := e.state()
+	if len(st.Egresses) != 1 || len(st.Egresses[0].Families) != 1 {
+		t.Fatalf("only the assigned IPv4 egress IP is steered: %+v", st)
+	}
+	f4 := st.Egresses[0].Families[0]
+	if f4.Family != 4 || !f4.IsGateway || !f4.ServiceMode || len(f4.RemoteBlocks) != 1 {
+		t.Fatalf("v4: %+v", f4)
+	}
+	var got egressv1.EgressNAT
+	_ = e.c.Get(context.Background(), client.ObjectKey{Name: "web"}, &got)
+	if got.Status.GatewayNode != "" {
+		t.Fatalf("gatewayNode not cleared: %q", got.Status.GatewayNode)
+	}
+	// both assigned
+	got.Status.LoadBalancer.IngressIPs = []string{"fc00:f853:ccd:e793::200", "172.18.0.200"}
+	if err := e.c.Status().Update(context.Background(), &got); err != nil {
+		t.Fatal(err)
+	}
+	e.sync()
+	if fs := e.state().Egresses[0].Families; len(fs) != 2 || !fs[1].IsGateway || !fs[1].ServiceMode {
+		t.Fatalf("both families: %+v", fs)
+	}
+	// no longer eligible: steering continues during the grace period, then stops
+	var n corev1.Node
+	_ = e.c.Get(context.Background(), client.ObjectKey{Name: "n1"}, &n)
+	n.Labels = nil
+	if err := e.c.Update(context.Background(), &n); err != nil {
+		t.Fatal(err)
+	}
+	e.clk = e.clk.Add(5 * time.Second)
+	e.sync()
+	if fs := e.state().Egresses; len(fs) != 1 || !fs[0].Families[0].IsGateway {
+		t.Fatalf("grace: %+v", fs)
+	}
+	e.clk = e.clk.Add(e.r.Cfg.SteerGrace)
+	e.sync()
+	if fs := e.state().Egresses; len(fs) != 0 {
+		t.Fatalf("after the grace period: %+v", fs)
+	}
+}

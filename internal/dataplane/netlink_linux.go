@@ -282,7 +282,7 @@ func (rtnl) Owned(_ context.Context, fam int) (Current, error) {
 		if r.Protocol != RouteProto {
 			continue
 		}
-		ru := Rule{Family: fam, Pref: r.Priority, IIF: r.IifName, Mark: r.Mark, Table: r.Table}
+		ru := Rule{Family: fam, Pref: max(r.Priority, 0), IIF: r.IifName, Mark: r.Mark, Table: r.Table}
 		switch {
 		case r.Mask != nil:
 			ru.MarkMask = *r.Mask
@@ -521,6 +521,58 @@ func do(op Op) error {
 		return proxyRequest(op.Proxy, false)
 	}
 	return fmt.Errorf("unknown operation %d", op.Kind)
+}
+
+// LocalRuleLast implements Netlink.
+func (rtnl) LocalRuleLast(_ context.Context, fam, pref int) (bool, error) {
+	rules, err := retryIntr(func() ([]netlink.Rule, error) { return netlink.RuleList(nlFamily(fam)) })
+	if err != nil {
+		return false, fmt.Errorf("listing rules: %w", err)
+	}
+	lastOurs, firstLocal := -1, -1
+	var local netlink.Rule
+	for i, r := range rules {
+		// the kernel omits FRA_PRIORITY 0; the library then reports -1
+		if max(r.Priority, 0) != pref {
+			continue
+		}
+		if r.Protocol == RouteProto {
+			lastOurs = i
+		}
+		if firstLocal < 0 && r.Table == unix.RT_TABLE_LOCAL && r.Mark == 0 && r.IifName == "" && r.OifName == "" && r.Src == nil && r.Dst == nil && !r.Invert {
+			firstLocal, local = i, r
+		}
+	}
+	if lastOurs < 0 || firstLocal < 0 || firstLocal > lastOurs {
+		return false, nil
+	}
+	// A new rule is inserted behind every rule of the same priority. No
+	// NLM_F_EXCL: the copy is identical to the rule it replaces.
+	if err := localRuleRequest(unix.RTM_NEWRULE, unix.NLM_F_CREATE, fam, pref, local.Protocol); err != nil {
+		return false, fmt.Errorf("adding the local rule (priority %d) behind the steering rules: %w", pref, err)
+	}
+	// deletes the first matching rule: the one in front
+	if err := localRuleRequest(unix.RTM_DELRULE, 0, fam, pref, local.Protocol); err != nil {
+		return false, fmt.Errorf("deleting the local rule (priority %d) in front of the steering rules: %w", pref, err)
+	}
+	return true, nil
+}
+
+// localRuleRequest sends "ip rule add|del pref PREF lookup local protocol P".
+func localRuleRequest(cmd, flags, fam, pref int, proto uint8) error {
+	req := nl.NewNetlinkRequest(cmd, flags|unix.NLM_F_ACK)
+	msg := nl.NewRtMsg()
+	msg.Family = uint8(nlFamily(fam))
+	msg.Table = unix.RT_TABLE_LOCAL
+	msg.Type = unix.FR_ACT_TO_TBL
+	msg.Protocol = proto
+	msg.Scope = unix.RT_SCOPE_UNIVERSE
+	req.AddData(msg)
+	u32 := func(v uint32) []byte { b := make([]byte, 4); nl.NativeEndian().PutUint32(b, v); return b }
+	req.AddData(nl.NewRtAttr(unix.FRA_PRIORITY, u32(uint32(pref))))
+	req.AddData(nl.NewRtAttr(unix.FRA_TABLE, u32(unix.RT_TABLE_LOCAL)))
+	_, err := req.Execute(unix.NETLINK_ROUTE, 0)
+	return err
 }
 
 // IsNotFound implements Netlink.

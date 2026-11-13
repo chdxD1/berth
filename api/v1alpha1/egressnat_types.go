@@ -23,7 +23,70 @@ const (
 	// another EgressNAT lists an identical destination prefix of the same
 	// family. If both select the same pod, the smallest EgressNAT name wins.
 	ConditionDestinationOverlap = "DestinationOverlap"
+	// ConditionLoadBalancerAssigned (announce mode Service) reports whether
+	// the load-balancer implementation assigned every egress IP to the
+	// EgressNAT's Service. Return traffic is steered only for assigned IPs.
+	ConditionLoadBalancerAssigned = "LoadBalancerAssigned"
 )
+
+// AnnounceMode is how the egress IPs are attracted to the cluster.
+// +kubebuilder:validation:Enum=Builtin;Service
+type AnnounceMode string
+
+const (
+	// AnnounceBuiltin: the nodes of gatewayNodeSelector elect one gateway per
+	// EgressNAT (Lease), which answers ARP / neighbour discovery for the
+	// egress IPs (proxy entries, gratuitous ARP / unsolicited NA on takeover)
+	// and steers all return traffic.
+	AnnounceBuiltin AnnounceMode = "Builtin"
+	// AnnounceService: the controller publishes a Service of type
+	// LoadBalancer requesting the egress IPs, with every node of
+	// gatewayNodeSelector as an endpoint; a load-balancer implementation
+	// (MetalLB, kube-vip, ...) announces them. Every eligible node steers,
+	// berth announces nothing itself. See docs/announcement.md.
+	AnnounceService AnnounceMode = "Service"
+)
+
+// Announce selects how the egress IPs are attracted.
+type Announce struct {
+	// Mode is Builtin (default) or Service.
+	// +kubebuilder:default=Builtin
+	// +optional
+	Mode AnnounceMode `json:"mode,omitempty"`
+	// Service configures the LoadBalancer Service of mode Service.
+	// +optional
+	Service *ServiceAnnounce `json:"service,omitempty"`
+}
+
+// ServiceAnnounce is passed through to the generated Service.
+type ServiceAnnounce struct {
+	// LoadBalancerClass of the Service (selects the implementation; changing
+	// it re-creates the Service).
+	// +optional
+	LoadBalancerClass *string `json:"loadBalancerClass,omitempty"`
+	// Annotations added to the Service. The controller requests the egress
+	// IPs with the annotations of the implementations it knows
+	// (metallb.io/loadBalancerIPs, kube-vip.io/loadbalancerIPs,
+	// lbipam.cilium.io/ips); an entry here with the same key wins.
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
+	// Labels added to the Service (e.g. for an implementation's service selectors).
+	// +optional
+	Labels map[string]string `json:"labels,omitempty"`
+	// ExternalTrafficPolicy of the Service. Local (default) makes the
+	// implementation announce only from nodes with an endpoint, i.e. the
+	// nodes of gatewayNodeSelector. With Cluster node selection is left to
+	// the implementation's own configuration.
+	// +kubebuilder:default=Local
+	// +kubebuilder:validation:Enum=Local;Cluster
+	// +optional
+	ExternalTrafficPolicy string `json:"externalTrafficPolicy,omitempty"`
+	// IPFamilyPolicy of the Service; default RequireDualStack with two
+	// egress IPs, SingleStack with one.
+	// +kubebuilder:validation:Enum=SingleStack;PreferDualStack;RequireDualStack
+	// +optional
+	IPFamilyPolicy string `json:"ipFamilyPolicy,omitempty"`
+}
 
 // OnUnavailable is what a node does with traffic of a selected pod to a
 // destination of this egress while it has no active port block for the
@@ -74,9 +137,16 @@ type EgressNATSpec struct {
 	// PodSelector selects the pods to NAT.
 	PodSelector metav1.LabelSelector `json:"podSelector"`
 
-	// GatewayNodeSelector restricts which nodes may act as the gateway.
+	// GatewayNodeSelector restricts which nodes may act as the gateway
+	// (Builtin) or attract and steer return traffic (Service).
 	// +optional
 	GatewayNodeSelector map[string]string `json:"gatewayNodeSelector,omitempty"`
+
+	// Announce selects how the egress IPs are attracted: Builtin (one
+	// elected gateway, default) or Service (a LoadBalancer Service handled
+	// by MetalLB, kube-vip, ...; every eligible node steers).
+	// +optional
+	Announce *Announce `json:"announce,omitempty"`
 
 	// PortRange is the range of ports handed out in blocks.
 	// +kubebuilder:default={min:1024,max:65535}
@@ -146,11 +216,30 @@ type BlockStatus struct {
 	IPv6 *BlockCount `json:"ipv6,omitempty"`
 }
 
+// LoadBalancerStatus is what the load-balancer implementation reported.
+type LoadBalancerStatus struct {
+	// Service is the generated Service (namespace/name).
+	Service string `json:"service"`
+	// IngressIPs are the addresses in the Service's status.loadBalancer.ingress.
+	// Return traffic is steered only for egress IPs listed here.
+	// +optional
+	// +listType=set
+	IngressIPs []string `json:"ingressIPs,omitempty"`
+}
+
 // EgressNATStatus defines the observed state of EgressNAT.
 type EgressNATStatus struct {
-	// GatewayNode is the node currently holding the gateway lease.
+	// GatewayNode is the node currently holding the gateway lease (Builtin).
 	// +optional
 	GatewayNode string `json:"gatewayNode,omitempty"`
+	// SteeringNodes are the nodes that receive and steer return traffic:
+	// the gateway (Builtin), or the ready endpoints of the Service (Service).
+	// +optional
+	// +listType=set
+	SteeringNodes []string `json:"steeringNodes,omitempty"`
+	// LoadBalancer is the state of the Service (announce mode Service).
+	// +optional
+	LoadBalancer *LoadBalancerStatus `json:"loadBalancer,omitempty"`
 	// +optional
 	Blocks BlockStatus `json:"blocks,omitempty"`
 	// +optional
@@ -164,7 +253,9 @@ type EgressNATStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster,shortName=enat
 // +kubebuilder:printcolumn:name="EgressIPs",type=string,JSONPath=`.spec.egressIPs`
+// +kubebuilder:printcolumn:name="Announce",type=string,JSONPath=`.spec.announce.mode`
 // +kubebuilder:printcolumn:name="Gateway",type=string,JSONPath=`.status.gatewayNode`
+// +kubebuilder:printcolumn:name="Steering",type=string,JSONPath=`.status.steeringNodes`,priority=1
 // +kubebuilder:printcolumn:name="V4 Blocks",type=integer,JSONPath=`.status.blocks.ipv4.allocated`
 // +kubebuilder:printcolumn:name="V6 Blocks",type=integer,JSONPath=`.status.blocks.ipv6.allocated`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

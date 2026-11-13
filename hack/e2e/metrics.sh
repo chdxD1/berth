@@ -270,7 +270,8 @@ phase_metrics_scrape() {
   [ "$(python3 "$METRIC" count berth_gateway_lease_renew_failures_total <<<"$t")" -ge 1 ] || missing+="$CP:lease_renew_failures "
   t=$(mscrape controller)
   for exp in berth_egress_blocks_allocated berth_egress_blocks_total berth_egress_allocation_ratio berth_egress_nodes_with_blocks \
-             berth_egress_valid berth_egress_gateway_elected berth_egress_destination_overlap berth_controller_portblock_gc_total; do
+             berth_egress_valid berth_egress_gateway_elected berth_egress_destination_overlap berth_controller_portblock_gc_total \
+             berth_egress_announce_mode berth_egress_steering_nodes; do
     [ "$(python3 "$METRIC" count "$exp" <<<"$t")" -ge 1 ] || missing+="controller:$exp "
   done
   mrec "all documented agent and controller series are exported" "${missing:+missing: $missing}" "$([ -z "$missing" ]; echo $?)"

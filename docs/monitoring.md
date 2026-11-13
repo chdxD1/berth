@@ -156,11 +156,12 @@ series can be larger than `ports_in_use`.
 
 | Name | Type | Labels | Meaning |
 |---|---|---|---|
-| `berth_node_is_gateway` | gauge | egress | 1 when this node holds the gateway role of the egress. Exported for every valid egress. |
+| `berth_node_is_gateway` | gauge | egress | 1 when this node steers return traffic of the egress: it holds the gateway lease (announce mode Builtin), or it matches `gatewayNodeSelector` and at least one egress IP is assigned to the Service (announce mode Service, also during `--steer-grace` after it stopped). Exported for every valid egress. |
 | `berth_gateway_transitions_total` | counter | egress, event | Times this node `acquired` or `lost` the role; only on nodes that match `gatewayNodeSelector`. The first acquisition after an agent start counts. |
 | `berth_gateway_lease_renew_failures_total` | counter | egress | Lease acquire/renew attempts that failed with an API error (lost races are not failures). |
 | `berth_gateway_remote_blocks` | gauge | egress, family | Blocks of other nodes this node steers return traffic for (0 unless gateway). |
 | `berth_gateway_remote_nodes` | gauge | egress, family | Distinct other nodes it steers to (0 unless gateway). |
+| `berth_steering_packets_total` | counter | egress, family, result | Announce mode Service only ([announcement.md](announcement.md)): packets to the egress IP this node `received`, handed to its own conntrack because the port is in one of its blocks (`local`), or `dropped` (no block matches: a port outside every block, an unsteerable protocol, an unsolicited connection to an own block). Steered to another node = `received - local - dropped`. Comparing `received` across nodes shows how the load-balancer implementation spreads return traffic (one node in layer 2, several with BGP ECMP). From the nft counters `rx_v4_<egress>`, `local_v4_<egress>`, `unsteered_v4_<egress>` (and `_v6_`). |
 
 ### Agent: leak protection and CNI (unchanged names)
 
@@ -189,8 +190,11 @@ deleted egress or family are now removed as well.
 | `berth_egress_allocation_ratio` | gauge | egress, family | `allocated / total`. |
 | `berth_egress_nodes_with_blocks` | gauge | egress, family | Distinct nodes holding at least one block. |
 | `berth_egress_valid` | gauge | egress | 1 when the spec is valid (condition `Valid`), 0 when it is rejected (an invalid egress has no block series). |
-| `berth_egress_gateway_elected` | gauge | egress | 1 when `status.gatewayNode` names an existing node. |
+| `berth_egress_gateway_elected` | gauge | egress | 1 when `status.gatewayNode` names an existing node (always 0 in announce mode Service, which elects no gateway). |
 | `berth_egress_destination_overlap` | gauge | egress | 1 when another EgressNAT lists an identical destination prefix. |
+| `berth_egress_announce_mode` | gauge | egress, mode | 1 for the announce mode of the egress (`Builtin` or `Service`); one series per egress. |
+| `berth_egress_steering_nodes` | gauge | egress | Length of `status.steeringNodes`: 1 with an elected gateway (Builtin), the ready endpoints of the Service while an egress IP is assigned (Service). |
+| `berth_egress_lb_ip_assigned` | gauge | egress, family | Announce mode Service only: 1 when the load-balancer implementation reported the egress IP of the family in the Service's `status.loadBalancer.ingress` (condition `LoadBalancerAssigned`). Return traffic of an unassigned family is not steered. |
 | `berth_controller_portblock_gc_total` | counter | reason | PortBlocks the controller deleted as a safety net: `egress_deleted`, `node_deleted`, `egress_ip_mismatch`, `invalid_block`, `overlap`. Anything but `egress_deleted`/`node_deleted` points at a bug or a manual edit. |
 
 ## Alerts

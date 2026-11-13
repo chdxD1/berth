@@ -244,6 +244,16 @@ func (l *Linux) Apply(ctx context.Context, s State) error {
 	if err := l.run(ctx, p.Adds, false); err != nil {
 		errs = append(errs, err)
 	}
+	if d.SteerBeforeLocal {
+		for _, fam := range []int{4, 6} {
+			moved, err := l.NL.LocalRuleLast(ctx, fam, ServiceRulePref)
+			if err != nil {
+				errs = append(errs, err)
+			} else if moved {
+				logger.Info("moved the local routing rule behind the steering rules", "family", fam, "priority", ServiceRulePref)
+			}
+		}
+	}
 	if err := l.syncNFT(ctx, d.Table); err != nil {
 		errs = append(errs, err)
 	}

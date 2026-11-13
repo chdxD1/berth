@@ -70,6 +70,8 @@ func (f *fakeSystem) Do(_ context.Context, op Op) error {
 	return f.failed(c)
 }
 
+func (f *fakeSystem) LocalRuleLast(context.Context, int, int) (bool, error) { return false, nil }
+
 func (f *fakeSystem) IsNotFound(err error) bool {
 	return strings.Contains(err.Error(), "no such process")
 }
@@ -703,4 +705,173 @@ func (r *recorder) WriteSysctl(p, v string) error {
 func (r *recorder) Do(ctx context.Context, op Op) error {
 	r.changes = append(r.changes, op.String())
 	return r.Netlink.Do(ctx, op)
+}
+
+// TestNetnsServiceMode (root, scratch netns like TestNetnsIntegration) checks
+// announce mode Service on a real kernel: the fwmark rules sit at priority 0
+// in front of the "lookup local" rule, so return traffic is steered into the
+// tunnel even when the egress IP is a local address of the node (kube-vip
+// binds the VIP, kube-proxy IPVS binds LoadBalancer IPs to kube-ipvs0), the
+// local rule is moved back behind them when something puts it in front, and
+// real packets from a "world" namespace are steered (remote block), handed to
+// conntrack (own block) or dropped (no block), with and without the egress IP
+// being local.
+//
+//	go test -c -o /tmp/dataplane.test ./internal/dataplane
+//	sudo ip netns add srv6s && sudo BERTH_NETNS_TEST=1 ip netns exec srv6s /tmp/dataplane.test -test.run NetnsServiceMode -test.v
+func TestNetnsServiceMode(t *testing.T) {
+	if os.Getenv("BERTH_NETNS_TEST") != "1" || os.Geteuid() != 0 {
+		t.Skip("set BERTH_NETNS_TEST=1 and run as root in a scratch netns")
+	}
+	for _, tool := range []string{"nft", "python3"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool + " (test tool) not installed")
+		}
+	}
+	sh := func(c string) string {
+		out, err := exec.Command("sh", "-c", c).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", c, err, out)
+		}
+		return string(out)
+	}
+	world := fmt.Sprintf("berthw%d", os.Getpid())
+	t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", world).Run() })
+	sh("ip link add eth0 type dummy 2>/dev/null; ip link set lo up; ip link set eth0 up; ip addr replace 172.18.0.4/16 dev eth0; ip -6 addr replace fc00:f853:ccd:e793::4/64 dev eth0 nodad;" +
+		"ip route replace default via 172.18.0.1; ip -6 route replace default via fc00:f853:ccd:e793::1;" +
+		"sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0;" +
+		"ip netns add " + world + "; ip link add vn type veth peer name vw netns " + world + "; ip link set vn up; ip addr add 192.0.2.1/24 dev vn; ip -6 addr add 2001:db8:1::1/64 dev vn nodad;" +
+		"ip -n " + world + " link set lo up; ip -n " + world + " link set vw up; ip -n " + world + " addr add 192.0.2.2/24 dev vw; ip -n " + world + " -6 addr add 2001:db8:1::2/64 dev vw nodad;" +
+		"ip -n " + world + " route add 172.18.200.1/32 via 192.0.2.1; ip -n " + world + " -6 route add fc00:f853:ccd:e793::c8:1/128 via 2001:db8:1::1")
+	ctx := context.Background()
+	l, err := NewLinuxWithOptions(DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Announce = &fakeAnnouncer{}
+	order := func(fam string) string { // the priority-0 rules in kernel order
+		var out []string
+		for _, line := range strings.Split(sh("ip "+fam+" rule show"), "\n") {
+			if strings.HasPrefix(line, "0:") {
+				out = append(out, strings.TrimSpace(strings.TrimPrefix(line, "0:")))
+			}
+		}
+		return strings.Join(out, " | ")
+	}
+	wantOrder := func(fam string) {
+		t.Helper()
+		o := order(fam)
+		if strings.Count(o, "lookup local") != 1 || !strings.HasSuffix(o, "from all lookup local") || strings.Count(o, "fwmark") != 2 {
+			t.Fatalf("ip %s rule: want the 2 fwmark rules then exactly one local rule at priority 0, got %q", fam, o)
+		}
+	}
+	if err := l.Apply(ctx, stateService()); err != nil {
+		t.Fatal(err)
+	}
+	wantOrder("-4")
+	wantOrder("-6")
+	if out := sh("ip link show berth-eip 2>&1 || true; ip neigh show proxy; ip -6 neigh show proxy"); !strings.Contains(out, "does not exist") || strings.Contains(out, "proxy") {
+		t.Fatalf("Service mode must not attract:\n%s", out)
+	}
+	// converged: a second apply changes nothing but route replaces
+	rec := &recorder{System: l.Sys, Netlink: l.NL, NFT: l.NFT}
+	l.Sys, l.NL, l.NFT = rec, rec, rec
+	if err := l.Apply(ctx, stateService()); err != nil {
+		t.Fatal(err)
+	}
+	l.Sys, l.NL, l.NFT = rec.System, rec.Netlink, rec.NFT
+	for _, c := range rec.changes {
+		if !strings.Contains(c, "route replace") {
+			t.Errorf("not converged, re-apply ran: %s", c)
+		}
+	}
+	counters := func() map[string]uint64 {
+		m, err := l.Counters(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	tnlTX := func() int {
+		var n int
+		fmt.Sscan(strings.TrimSpace(sh("cat /sys/class/net/berth-tnl/statistics/tx_packets")), &n)
+		return n
+	}
+	send := func(dst string, port int) {
+		t.Helper()
+		fam := "AF_INET"
+		if strings.Contains(dst, ":") {
+			fam = "AF_INET6"
+		}
+		sh(fmt.Sprintf("ip netns exec %s python3 -c 'import socket; s=socket.socket(socket.%s, socket.SOCK_DGRAM); s.bind((\"\", 9001)); s.sendto(b\"x\", (\"%s\", %d))'", world, fam, dst, port))
+		time.Sleep(100 * time.Millisecond)
+	}
+	routeGet := func(fam, dst, src string, mark uint32) string {
+		return sh(fmt.Sprintf("ip %s route get %s from %s iif vn mark %#x", fam, dst, src, mark))
+	}
+	for _, local := range []bool{false, true} {
+		if local { // kube-vip / IPVS: the egress IP becomes a local address
+			sh("ip addr add 172.18.200.1/32 dev eth0; ip -6 addr add fc00:f853:ccd:e793::c8:1/128 dev eth0 nodad")
+			if !strings.Contains(routeGet("-4", "172.18.200.1", "192.0.2.2", 0), "local") {
+				t.Fatal("test setup: the egress IP should be local now")
+			}
+		}
+		for _, c := range []struct{ fam, dst, src string }{{"-4", "172.18.200.1", "192.0.2.2"}, {"-6", "fc00:f853:ccd:e793::c8:1", "2001:db8:1::2"}} {
+			if r := routeGet(c.fam, c.dst, c.src, 0xd4); !strings.Contains(r, "dev berth-tnl") || strings.Contains(r, "local") {
+				t.Fatalf("local=%v: a steered packet (mark 0xd4) must be routed into the tunnel:\n%s", local, r)
+			}
+		}
+		// real packets: remote block (w2's 1088-1151 / 2048-2111), own block, no block
+		c0, tx0 := counters(), tnlTX()
+		send("172.18.200.1", 1100)
+		send("fc00:f853:ccd:e793::c8:1", 2050)
+		send("172.18.200.1", 9220) // own block, unsolicited: conntrack NEW
+		send("172.18.200.1", 5000) // no block
+		send("fc00:f853:ccd:e793::c8:1", 5000)
+		c1, tx1 := counters(), tnlTX()
+		d := func(n string) uint64 { return c1[n] - c0[n] }
+		if tx1-tx0 != 2 || d("rx_v4_web") != 3 || d("rx_v6_web") != 2 || d("local_v4_web") != 1 || d("unsteered_v6_web") != 1 {
+			t.Fatalf("local=%v: tunnel tx +%d (want 2), rx v4 +%d (3) v6 +%d (2), local v4 +%d (1), unsteered v4 +%d v6 +%d (1)",
+				local, tx1-tx0, d("rx_v4_web"), d("rx_v6_web"), d("local_v4_web"), d("unsteered_v4_web"), d("unsteered_v6_web"))
+		}
+		// v4: port 5000 at raw, plus (EIP not local) the unsolicited
+		// connection to the own block in the forward hook
+		want := uint64(1)
+		if !local {
+			want = 2
+		}
+		if d("unsteered_v4_web") != want {
+			t.Fatalf("local=%v: unsteered v4 +%d, want %d", local, d("unsteered_v4_web"), want)
+		}
+	}
+	// something puts the local rule in front of ours again (here: our rules
+	// re-created): the next apply moves it back
+	sh("ip rule del pref 0 fwmark 0xd4/0xff lookup 21460; ip rule add pref 0 fwmark 0xd4/0xff lookup 21460 proto 83")
+	if r := routeGet("-4", "172.18.200.1", "192.0.2.2", 0xd4); !strings.Contains(r, "local") {
+		t.Fatalf("negative control: with the local rule in front the steered packet is delivered locally, got:\n%s", r)
+	}
+	if err := l.Apply(ctx, stateService()); err != nil {
+		t.Fatal(err)
+	}
+	wantOrder("-4")
+	wantOrder("-6")
+	if r := routeGet("-4", "172.18.200.1", "192.0.2.2", 0xd4); !strings.Contains(r, "dev berth-tnl") {
+		t.Fatalf("after the fix-up:\n%s", r)
+	}
+	// switching to builtin moves the rules to priority 100 and leaves the
+	// local rule alone; cleanup leaves exactly one local rule
+	if err := l.Apply(ctx, stateGatewaySource()); err != nil {
+		t.Fatal(err)
+	}
+	if o := order("-4"); o != "from all lookup local" {
+		t.Fatalf("builtin: priority 0 is %q", o)
+	}
+	if err := l.Cleanup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, fam := range []string{"-4", "-6"} {
+		if o := order(fam); o != "from all lookup local" {
+			t.Fatalf("after cleanup ip %s rule priority 0: %q", fam, o)
+		}
+	}
 }

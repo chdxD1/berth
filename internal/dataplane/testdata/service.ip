@@ -1,0 +1,19 @@
+link berth-vrf vrf table=4600 mtu=0 addr=127.0.0.1/8
+link berth-tnl ip6tnl table=0 mtu=1460 addr=
+sysctl net/ipv4/conf/berth-vrf/rp_filter=2
+sysctl net/ipv6/conf/all/seg6_enabled=1
+sysctl net/ipv6/conf/eth0/seg6_enabled=1
+sysctl net/vrf/strict_mode=1
+route -6 fd5e:6e61:74::242:ac12:4/128 encap seg6local action End.DT46 vrftable 4600 dev berth-vrf table 254
+route -6 fd5e:6e61:74::242:ac12:2/128 via fc00:f853:ccd:e793::2 table 254
+route -4 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev berth-tnl table 21397
+route -6 ::/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev berth-tnl table 21397
+route -6 fd5e:6e61:74::242:ac12:3/128 via fc00:f853:ccd:e793::3 table 254
+route -4 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:3 hoplimit 64 dev berth-tnl table 21460
+route -6 ::/0 encap ip6 dst fd5e:6e61:74::242:ac12:3 hoplimit 64 dev berth-tnl table 21460
+rule -4 pref 900 iif berth-vrf lookup 254
+rule -6 pref 900 iif berth-vrf lookup 254
+rule -4 pref 0 fwmark 0x95/0xff lookup 21397
+rule -6 pref 0 fwmark 0x95/0xff lookup 21397
+rule -4 pref 0 fwmark 0xd4/0xff lookup 21460
+rule -6 pref 0 fwmark 0xd4/0xff lookup 21460

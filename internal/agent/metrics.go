@@ -34,6 +34,10 @@ var (
 		Help:    "Time a CNI ADD of a selected pod waited for the dataplane.",
 		Buckets: []float64{.05, .1, .25, .5, 1, 2, 5, 10},
 	})
+	steeringPackets = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "berth_steering_packets_total",
+		Help: "Announce mode Service: packets to the egress IP this node received (received), handed to local conntrack because the port is in one of its own blocks (local), or dropped because no block matches (dropped), from the nft counters. Steered to another node = received - local - dropped.",
+	}, []string{"egress", "family", "result"})
 	conntrackFlushed = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "berth_conntrack_flushes_total",
 		Help: "conntrack deletions for pod addresses: leaked (flows that left un-NATed before the pod's rules existed), deleted (flows of a deleted pod NATed to an egress IP).",
@@ -50,7 +54,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(guardPackets, holdPackets, holdLatency, cniRequests, cniAddWait, conntrackFlushed, chainReasserts, chainGap)
+	metrics.Registry.MustRegister(guardPackets, holdPackets, steeringPackets, holdLatency, cniRequests, cniAddWait, conntrackFlushed, chainReasserts, chainGap)
 	// exported from 0, so that increase() sees the first request, and so that
 	// the series exist on an agent that has not seen a CNI request yet
 	for _, c := range []string{"ADD", "DEL", "CHECK", "GC"} {
@@ -184,7 +188,7 @@ func (m *nodeMetrics) touch(egress, family string) {
 // forgetFamily deletes every counter series of one egress/family.
 func (m *nodeMetrics) forgetFamily(egress, family string) {
 	l := prometheus.Labels{"egress": egress, "family": family}
-	for _, v := range []*prometheus.CounterVec{m.claims, m.releases, m.drains, m.undrains, m.usageErrors, guardPackets, holdPackets} {
+	for _, v := range []*prometheus.CounterVec{m.claims, m.releases, m.drains, m.undrains, m.usageErrors, guardPackets, holdPackets, steeringPackets} {
 		v.DeletePartialMatch(l)
 	}
 }
@@ -192,7 +196,7 @@ func (m *nodeMetrics) forgetFamily(egress, family string) {
 // forgetEgress deletes every counter series of an egress.
 func (m *nodeMetrics) forgetEgress(egress string) {
 	l := prometheus.Labels{"egress": egress}
-	for _, v := range []*prometheus.CounterVec{m.claims, m.releases, m.drains, m.undrains, m.usageErrors, m.gwTransitions, m.leaseFailures, guardPackets, holdPackets} {
+	for _, v := range []*prometheus.CounterVec{m.claims, m.releases, m.drains, m.undrains, m.usageErrors, m.gwTransitions, m.leaseFailures, guardPackets, holdPackets, steeringPackets} {
 		v.DeletePartialMatch(l)
 	}
 }
@@ -212,7 +216,7 @@ var (
 	descUsageTS     = dn("conntrack_usage_last_success_timestamp_seconds", "Unix time of the last successful conntrack usage sample of the owned blocks. Absent while the node owns no block of the egress/family.", "egress", "family")
 	descGrow        = dn("node_grow_threshold_ratio", "Configured --grow-threshold: another block is obtained when utilization reaches it.")
 	descShrink      = dn("node_shrink_threshold_ratio", "Configured --shrink-threshold: a block is drained when the others would stay below it.")
-	descIsGateway   = dn("node_is_gateway", "1 when this node currently holds the gateway role of the egress.", "egress")
+	descIsGateway   = dn("node_is_gateway", "1 when this node currently steers return traffic of the egress: it holds the gateway lease (announce mode Builtin), or it is eligible and an egress IP is assigned to the Service (announce mode Service).", "egress")
 	descRemoteBlk   = dn("gateway_remote_blocks", "Blocks of other nodes this node steers return traffic for (0 unless it is the gateway).", "egress", "family")
 	descRemoteNodes = dn("gateway_remote_nodes", "Distinct other nodes this node steers return traffic to (0 unless it is the gateway).", "egress", "family")
 )

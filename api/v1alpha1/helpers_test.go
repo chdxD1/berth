@@ -55,3 +55,34 @@ func TestParseDestinations(t *testing.T) {
 		t.Fatal(fam)
 	}
 }
+
+func TestValidateAnnounce(t *testing.T) {
+	base := func() EgressNATSpec {
+		return EgressNATSpec{EgressIPs: []string{"192.0.2.1", "2001:db8::1"}, Announce: &Announce{Mode: AnnounceService, Service: &ServiceAnnounce{}}}
+	}
+	s := base()
+	if err := s.Validate(); err != nil || s.EffectiveAnnounceMode() != AnnounceService || s.ServiceAnnounceOrEmpty().EffectiveExternalTrafficPolicy() != "Local" {
+		t.Fatalf("valid Service spec: %v", err)
+	}
+	for name, mut := range map[string]func(*EgressNATSpec){
+		"mode":         func(s *EgressNATSpec) { s.Announce.Mode = "BGP" },
+		"etp":          func(s *EgressNATSpec) { s.Announce.Service.ExternalTrafficPolicy = "Nope" },
+		"single stack": func(s *EgressNATSpec) { s.Announce.Service.IPFamilyPolicy = "SingleStack" },
+		"require dual": func(s *EgressNATSpec) { s.EgressIPs = s.EgressIPs[:1]; s.Announce.Service.IPFamilyPolicy = "RequireDualStack" },
+	} {
+		s := base()
+		mut(&s)
+		if s.Validate() == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+	var empty EgressNATSpec
+	if empty.EffectiveAnnounceMode() != AnnounceBuiltin {
+		t.Fatal("default mode")
+	}
+	s = base()
+	s.Announce.Service.ExternalTrafficPolicy = "Cluster"
+	if w := s.Warnings(); len(w) != 1 || !strings.Contains(w[0], "Cluster") {
+		t.Fatalf("warnings %v", w)
+	}
+}

@@ -86,6 +86,7 @@ func runAgent(args []string) error {
 	fs.Float64Var(&cfg.ShrinkThreshold, "shrink-threshold", cfg.ShrinkThreshold, "drain a block when the others would stay below this utilization")
 	fs.DurationVar(&cfg.DrainGrace, "drain-grace", cfg.DrainGrace, "minimum time a block drains before it is released")
 	fs.IntVar(&cfg.MaxClaimTries, "max-claim-attempts", cfg.MaxClaimTries, "Create attempts per claim step")
+	fs.DurationVar(&cfg.SteerGrace, "steer-grace", cfg.SteerGrace, "announce mode Service: keep steering an egress IP this long after the node stopped being eligible or the address stopped being assigned")
 	fs.StringVar(&metricsAddr, "metrics-bind-address", "127.0.0.1:9811", "metrics endpoint (0 disables). Prometheus must reach it: bind the node's InternalIP, e.g. $(HOST_IP):9811 (see docs/monitoring.md)")
 	fs.BoolVar(&metricsSecure, "metrics-secure", false, "serve metrics over HTTPS (self-signed certificate) and require a bearer token that is authorized to GET /metrics (TokenReview + SubjectAccessReview)")
 	fs.StringVar(&probeAddr, "health-probe-bind-address", ":9810", "health/readiness probe endpoint")
@@ -175,7 +176,7 @@ func runController(args []string) error {
 	fs.BoolVar(&metricsSecure, "metrics-secure", false, "serve metrics over HTTPS (self-signed certificate) and require a bearer token that is authorized to GET /metrics (TokenReview + SubjectAccessReview)")
 	fs.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health/readiness probe endpoint")
 	fs.BoolVar(&leaderElect, "leader-elect", false, "enable leader election (for replicas > 1)")
-	fs.StringVar(&ns, "namespace", ns, "namespace for the controller's leader election lease (env POD_NAMESPACE)")
+	fs.StringVar(&ns, "namespace", ns, "namespace for the controller's leader election lease, the Services of announce mode Service and the agent pods (env POD_NAMESPACE)")
 	zo := zap.Options{Development: false}
 	zo.BindFlags(fs)
 	_ = fs.Parse(args)
@@ -193,11 +194,12 @@ func runController(args []string) error {
 		LeaderElectionID:           "berth-controller",
 		LeaderElectionNamespace:    ns,
 		LeaderElectionResourceLock: "leases",
+		Cache:                      controller.CacheOptions(ns),
 	})
 	if err != nil {
 		return err
 	}
-	if err := controller.Setup(mgr); err != nil {
+	if err := controller.Setup(mgr, ns); err != nil {
 		return err
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

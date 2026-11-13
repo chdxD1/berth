@@ -37,17 +37,22 @@ const (
 
 // FamilyState is the desired state for one egress IP family.
 type FamilyState struct {
-	Family         int            // 4 or 6
-	EgressIP       netip.Addr     // the shared egress address
-	LocalPodIPs    []netip.Addr   // selected pods on this node (this family)
-	ActiveBlocks   []PortRange    // owned, used for new connections
-	DrainingBlocks []PortRange    // owned, no new connections, replies still accepted
-	IsGateway      bool           // this node attracts and steers return traffic for EgressIP
-	RemoteBlocks   []RemoteBlock  // blocks owned by other nodes (needed when IsGateway)
-	ExcludedCIDRs  []netip.Prefix // hard exclusion: destinations never NATed (same family as EgressIP)
-	Destinations   []netip.Prefix // destinations this egress NATs (same family as EgressIP)
-	BypassCIDRs    []netip.Prefix // routed normally unless a more specific destination covers them
-	OnUnavailable  UnavailablePolicy
+	Family         int          // 4 or 6
+	EgressIP       netip.Addr   // the shared egress address
+	LocalPodIPs    []netip.Addr // selected pods on this node (this family)
+	ActiveBlocks   []PortRange  // owned, used for new connections
+	DrainingBlocks []PortRange  // owned, no new connections, replies still accepted
+	IsGateway      bool         // this node steers return traffic for EgressIP (and, unless ServiceMode, attracts it)
+	// ServiceMode (with IsGateway): steer without attracting the address
+	// (announce mode Service: a load-balancer implementation announces it).
+	// Every packet to EgressIP is dispatched: remote blocks are steered, own
+	// blocks go to local conntrack, everything else is dropped and counted.
+	ServiceMode   bool
+	RemoteBlocks  []RemoteBlock  // blocks owned by other nodes (needed when IsGateway)
+	ExcludedCIDRs []netip.Prefix // hard exclusion: destinations never NATed (same family as EgressIP)
+	Destinations  []netip.Prefix // destinations this egress NATs (same family as EgressIP)
+	BypassCIDRs   []netip.Prefix // routed normally unless a more specific destination covers them
+	OnUnavailable UnavailablePolicy
 }
 
 // EgressState is the desired state of one EgressNAT object.
@@ -97,7 +102,7 @@ func Normalize(s State) State {
 	for _, e := range s.Egresses {
 		ne := EgressState{Name: e.Name}
 		for _, f := range e.Families {
-			nf := FamilyState{Family: f.Family, EgressIP: f.EgressIP, IsGateway: f.IsGateway, OnUnavailable: f.OnUnavailable}
+			nf := FamilyState{Family: f.Family, EgressIP: f.EgressIP, IsGateway: f.IsGateway, ServiceMode: f.ServiceMode, OnUnavailable: f.OnUnavailable}
 			nf.LocalPodIPs = sortedCopy(f.LocalPodIPs, netip.Addr.Compare)
 			nf.ActiveBlocks = sortedCopy(f.ActiveBlocks, cmpRange)
 			nf.DrainingBlocks = sortedCopy(f.DrainingBlocks, cmpRange)

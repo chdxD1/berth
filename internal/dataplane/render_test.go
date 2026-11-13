@@ -116,6 +116,30 @@ func stateGatewaySource() State {
 	return s
 }
 
+// Announce mode Service: a steering node that is also a source node, both
+// families steered (v6 without own blocks).
+func stateService() State {
+	s := stateGatewaySource()
+	for i := range s.Egresses[0].Families {
+		s.Egresses[0].Families[i].ServiceMode = true
+	}
+	return s
+}
+
+// Announce mode Service: a steering node with nothing to steer to another
+// node (IPv4: only an own block; IPv6: no block at all, everything dropped),
+// next to a builtin egress this node is not the gateway of.
+func stateServiceLocalOnly() State {
+	s := stateService()
+	s.Egresses[0].Families[0].RemoteBlocks = nil
+	s.Egresses[0].Families[1].RemoteBlocks = nil
+	s.Egresses = append(s.Egresses, EgressState{Name: "zz-builtin", Families: []FamilyState{
+		{Family: 4, EgressIP: a("172.18.201.1"), LocalPodIPs: []netip.Addr{a("10.244.0.6")},
+			ActiveBlocks: []PortRange{{1024, 1087}}, ExcludedCIDRs: excl4, Destinations: all4},
+	}})
+	return s
+}
+
 func golden(t *testing.T, name, got string) {
 	t.Helper()
 	p := filepath.Join("testdata", name)
@@ -176,6 +200,8 @@ func TestRenderGolden(t *testing.T) {
 		"gateway":        stateGateway(),
 		"gateway_source": stateGatewaySource(),
 		"destinations":   stateDestinations(),
+		"service":        stateService(),
+		"service_local":  stateServiceLocalOnly(),
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := render(t, s)
@@ -342,7 +368,7 @@ func TestNFTSyntax(t *testing.T) {
 	if _, err := exec.LookPath("nft"); err != nil {
 		t.Skip("nft not installed")
 	}
-	for _, s := range []State{stateSource(), stateMultiBlock(), stateGateway(), stateGatewaySource(), stateDestinations(), stateUnavailable()} {
+	for _, s := range []State{stateSource(), stateMultiBlock(), stateGateway(), stateGatewaySource(), stateDestinations(), stateUnavailable(), stateService(), stateServiceLocalOnly()} {
 		d := render(t, s)
 		cmd := exec.Command("nft", "-c", "-f", "-")
 		cmd.Stdin = strings.NewReader(d.NFT)
@@ -390,5 +416,67 @@ func TestNormalizeSortsDestinations(t *testing.T) {
 	a2.Egresses[0].Families[0].BypassCIDRs = byp4[:2]
 	if Equal(a1, a2) {
 		t.Fatal("bypass change must be a state change")
+	}
+}
+
+// Announce mode Service: no attraction (no dummy device, proxy entry or
+// route to it), the fwmark rules at priority 0 ahead of the local rule, the
+// own block handed to conntrack, everything else to the egress IP dropped.
+func TestServiceModeSteersWithoutAttracting(t *testing.T) {
+	d := render(t, stateService())
+	if len(d.Proxies) != 0 || !d.SteerBeforeLocal {
+		t.Fatalf("proxies %v, steerBeforeLocal %v", d.Proxies, d.SteerBeforeLocal)
+	}
+	for _, l := range d.Links {
+		if l.Name == EIPDev {
+			t.Fatal("no dummy device in Service mode")
+		}
+	}
+	for _, r := range d.Routes {
+		if r.Dev == EIPDev {
+			t.Fatalf("route to the dummy device: %+v", r)
+		}
+	}
+	for _, r := range d.Rules {
+		if r.MarkMask != 0 && r.Pref != ServiceRulePref {
+			t.Fatalf("fwmark rule not at priority %d: %+v", ServiceRulePref, r)
+		}
+	}
+	for _, want := range []string{"9216-9279 : jump x0_v4_own", "1024-1087 : jump to_n149", `counter name "unsteered_v4_web" drop`,
+		`ip daddr 172.18.200.1 jump x0_v4`, `ip6 daddr fc00:f853:ccd:e793::c8:1 jump x1_v6`, "fib daddr type local accept",
+		`ip daddr 172.18.200.1 ct state { new, invalid } counter name "unsteered_v4_web" drop`} {
+		if !strings.Contains(d.NFT, want) {
+			t.Errorf("missing %q in\n%s", want, d.NFT)
+		}
+	}
+	// counters for the agent's metrics
+	kinds := map[string]bool{}
+	for _, c := range d.Counters {
+		kinds[c.Kind] = true
+	}
+	if !kinds[CounterRx] || !kinds[CounterLocal] || !kinds[CounterUnsteered] {
+		t.Fatalf("counters %+v", d.Counters)
+	}
+	// nothing to steer to another node: no tunnel and no rules, still the drop
+	d = render(t, stateServiceLocalOnly())
+	if d.SteerBeforeLocal || len(d.Remotes) != 0 || strings.Contains(d.NFT, "to_n") || !strings.Contains(d.NFT, `counter name "unsteered_v6_web" drop`) {
+		t.Fatalf("local only:\n%s", d.NFT)
+	}
+	// a source node of a Service-mode egress that does not steer still drops
+	// unsolicited packets to the egress IP that reach its forward hook
+	src := stateSource()
+	for i := range src.Egresses[0].Families {
+		src.Egresses[0].Families[i].ServiceMode = true
+	}
+	d = render(t, src)
+	if !strings.Contains(d.NFT, `ip daddr 172.18.200.1 ct state { new, invalid } counter name "unsteered_v4_web" drop`) || strings.Contains(d.NFT, "jump x0_v4") || strings.Contains(d.NFT, "rx_v4_web") {
+		t.Fatalf("Service-mode source node:\n%s", d.NFT)
+	}
+	// builtin egresses next to it keep the builtin rules
+	b := render(t, stateGateway())
+	for _, r := range b.Rules {
+		if r.MarkMask != 0 && r.Pref != GatewayRulePref {
+			t.Fatalf("builtin rule moved: %+v", r)
+		}
 	}
 }

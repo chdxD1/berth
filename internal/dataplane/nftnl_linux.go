@@ -364,6 +364,22 @@ func exprFromLib(e expr.Any, sets map[string]*nftSet) nftExpr {
 		return nftExpr{Op: "queue", Num: uint32(x.Num), Total: uint32(x.Total), Flags: uint32(x.Flag)}
 	case *expr.Notrack:
 		return nftExpr{Op: "notrack"}
+	case *expr.Fib:
+		var res, fl uint32
+		switch {
+		case x.ResultOIF:
+			res = 1
+		case x.ResultOIFNAME:
+			res = 2
+		case x.ResultADDRTYPE:
+			res = nftFibResultAddrType
+		}
+		for i, on := range []bool{x.FlagSADDR, x.FlagDADDR, x.FlagMARK, x.FlagIIF, x.FlagOIF, x.FlagPRESENT} {
+			if on {
+				fl |= 1 << i
+			}
+		}
+		return nftExpr{Op: "fib", Key: res, Flags: fl, Reg: x.Register}
 	}
 	return nftExpr{Op: fmt.Sprintf("unknown %T %+v", e, e)}
 }
@@ -561,6 +577,9 @@ func exprToLib(c *nftables.Conn, t *nftables.Table, e nftExpr) (expr.Any, error)
 		return &expr.Queue{Num: uint16(e.Num), Total: uint16(e.Total), Flag: expr.QueueFlag(e.Flags)}, nil
 	case "notrack":
 		return &expr.Notrack{}, nil
+	case "fib":
+		return &expr.Fib{Register: e.Reg, ResultADDRTYPE: e.Key == nftFibResultAddrType, ResultOIF: e.Key == 1, ResultOIFNAME: e.Key == 2,
+			FlagSADDR: e.Flags&1 != 0, FlagDADDR: e.Flags&2 != 0, FlagMARK: e.Flags&4 != 0, FlagIIF: e.Flags&8 != 0, FlagOIF: e.Flags&16 != 0, FlagPRESENT: e.Flags&32 != 0}, nil
 	}
 	return nil, fmt.Errorf("nft: cannot encode expression %q", e.Op)
 }

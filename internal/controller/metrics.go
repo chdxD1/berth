@@ -41,6 +41,9 @@ type egressSnap struct {
 	valid, gateway bool
 	overlap        bool
 	fams           []famCount
+	mode           string          // announce mode
+	steering       int             // len(status.steeringNodes)
+	lbAssigned     map[string]bool // family -> assigned (announce mode Service only)
 }
 
 // NewMetrics returns the controller metrics (not registered yet).
@@ -76,12 +79,15 @@ var (
 	dNodes           = prometheus.NewDesc("berth_egress_nodes_with_blocks", "Distinct nodes that hold at least one block of the egress and family.", []string{"egress", "family"}, nil)
 	dValid           = prometheus.NewDesc("berth_egress_valid", "1 when the EgressNAT spec is valid (condition Valid), 0 when it is rejected.", []string{"egress"}, nil)
 	dGateway         = prometheus.NewDesc("berth_egress_gateway_elected", "1 when status.gatewayNode names an existing node (condition GatewayElected).", []string{"egress"}, nil)
+	dAnnounceMode    = prometheus.NewDesc("berth_egress_announce_mode", "1 for the announce mode of the egress (mode Builtin or Service).", []string{"egress", "mode"}, nil)
+	dSteeringNodes   = prometheus.NewDesc("berth_egress_steering_nodes", "Nodes that receive and steer return traffic (status.steeringNodes): the gateway (Builtin), or the ready endpoints of the Service while an egress IP is assigned (Service).", []string{"egress"}, nil)
+	dLBAssigned      = prometheus.NewDesc("berth_egress_lb_ip_assigned", "Announce mode Service: 1 when the load-balancer implementation assigned the egress IP of the family to the Service (condition LoadBalancerAssigned).", []string{"egress", "family"}, nil)
 	dOverlap         = prometheus.NewDesc("berth_egress_destination_overlap", "1 when another EgressNAT lists an identical destination prefix (condition DestinationOverlap).", []string{"egress"}, nil)
 )
 
 // Describe implements prometheus.Collector.
 func (m *Metrics) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{dBlocksAllocated, dBlocksTotal, dAllocRatio, dNodes, dValid, dGateway, dOverlap} {
+	for _, d := range []*prometheus.Desc{dBlocksAllocated, dBlocksTotal, dAllocRatio, dNodes, dValid, dGateway, dOverlap, dAnnounceMode, dSteeringNodes, dLBAssigned} {
 		ch <- d
 	}
 }
@@ -108,6 +114,18 @@ func (m *Metrics) Collect(ch chan<- prometheus.Metric) {
 		g(dValid, b2f(e.valid), e.name)
 		g(dGateway, b2f(e.gateway), e.name)
 		g(dOverlap, b2f(e.overlap), e.name)
+		if e.mode != "" {
+			g(dAnnounceMode, 1, e.name, e.mode)
+		}
+		g(dSteeringNodes, float64(e.steering), e.name)
+		fams := make([]string, 0, len(e.lbAssigned))
+		for f := range e.lbAssigned {
+			fams = append(fams, f)
+		}
+		sort.Strings(fams)
+		for _, f := range fams {
+			g(dLBAssigned, b2f(e.lbAssigned[f]), e.name, f)
+		}
 		for _, f := range e.fams {
 			g(dBlocksAllocated, float64(f.allocated), e.name, f.family)
 			g(dBlocksTotal, float64(f.total), e.name, f.family)

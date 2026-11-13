@@ -20,8 +20,15 @@ spec:
     - jsonPath: .spec.egressIPs
       name: EgressIPs
       type: string
+    - jsonPath: .spec.announce.mode
+      name: Announce
+      type: string
     - jsonPath: .status.gatewayNode
       name: Gateway
+      type: string
+    - jsonPath: .status.steeringNodes
+      name: Steering
+      priority: 1
       type: string
     - jsonPath: .status.blocks.ipv4.allocated
       name: V4 Blocks
@@ -58,6 +65,65 @@ spec:
           spec:
             description: EgressNATSpec defines the desired state of EgressNAT.
             properties:
+              announce:
+                description: |-
+                  Announce selects how the egress IPs are attracted: Builtin (one
+                  elected gateway, default) or Service (a LoadBalancer Service handled
+                  by MetalLB, kube-vip, ...; every eligible node steers).
+                properties:
+                  mode:
+                    default: Builtin
+                    description: Mode is Builtin (default) or Service.
+                    enum:
+                    - Builtin
+                    - Service
+                    type: string
+                  service:
+                    description: Service configures the LoadBalancer Service of mode
+                      Service.
+                    properties:
+                      annotations:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          Annotations added to the Service. The controller requests the egress
+                          IPs with the annotations of the implementations it knows
+                          (metallb.io/loadBalancerIPs, kube-vip.io/loadbalancerIPs,
+                          lbipam.cilium.io/ips); an entry here with the same key wins.
+                        type: object
+                      externalTrafficPolicy:
+                        default: Local
+                        description: |-
+                          ExternalTrafficPolicy of the Service. Local (default) makes the
+                          implementation announce only from nodes with an endpoint, i.e. the
+                          nodes of gatewayNodeSelector. With Cluster node selection is left to
+                          the implementation's own configuration.
+                        enum:
+                        - Local
+                        - Cluster
+                        type: string
+                      ipFamilyPolicy:
+                        description: |-
+                          IPFamilyPolicy of the Service; default RequireDualStack with two
+                          egress IPs, SingleStack with one.
+                        enum:
+                        - SingleStack
+                        - PreferDualStack
+                        - RequireDualStack
+                        type: string
+                      labels:
+                        additionalProperties:
+                          type: string
+                        description: Labels added to the Service (e.g. for an implementation's
+                          service selectors).
+                        type: object
+                      loadBalancerClass:
+                        description: |-
+                          LoadBalancerClass of the Service (selects the implementation; changing
+                          it re-creates the Service).
+                        type: string
+                    type: object
+                type: object
               blockSize:
                 default: 512
                 description: BlockSize is the number of ports per block; a power of
@@ -138,8 +204,9 @@ spec:
               gatewayNodeSelector:
                 additionalProperties:
                   type: string
-                description: GatewayNodeSelector restricts which nodes may act as
-                  the gateway.
+                description: |-
+                  GatewayNodeSelector restricts which nodes may act as the gateway
+                  (Builtin) or attract and steer return traffic (Service).
                 type: object
               namespaceSelector:
                 description: NamespaceSelector selects namespaces whose pods may be
@@ -370,8 +437,34 @@ spec:
                 x-kubernetes-list-type: map
               gatewayNode:
                 description: GatewayNode is the node currently holding the gateway
-                  lease.
+                  lease (Builtin).
                 type: string
+              loadBalancer:
+                description: LoadBalancer is the state of the Service (announce mode
+                  Service).
+                properties:
+                  ingressIPs:
+                    description: |-
+                      IngressIPs are the addresses in the Service's status.loadBalancer.ingress.
+                      Return traffic is steered only for egress IPs listed here.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  service:
+                    description: Service is the generated Service (namespace/name).
+                    type: string
+                required:
+                - service
+                type: object
+              steeringNodes:
+                description: |-
+                  SteeringNodes are the nodes that receive and steer return traffic:
+                  the gateway (Builtin), or the ready endpoints of the Service (Service).
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
             type: object
         required:
         - spec

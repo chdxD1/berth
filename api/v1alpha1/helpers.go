@@ -160,6 +160,9 @@ func (s *EgressNATSpec) Warnings() []string {
 	if usable == 0 {
 		w = append(w, "no destination matches the family of an egress IP: this egress never NATs")
 	}
+	if s.EffectiveAnnounceMode() == AnnounceService && s.ServiceAnnounceOrEmpty().EffectiveExternalTrafficPolicy() == "Cluster" {
+		w = append(w, "announce.service.externalTrafficPolicy Cluster: the load-balancer implementation may attract return traffic to nodes outside gatewayNodeSelector, which do not steer it")
+	}
 	return w
 }
 
@@ -184,6 +187,9 @@ func (s *EgressNATSpec) Validate() error {
 	if _, err := s.ParseEgressIPs(); err != nil {
 		return err
 	}
+	if err := validateAnnounce(s); err != nil {
+		return err
+	}
 	if _, err := s.ParseExcludedCIDRs(); err != nil {
 		return err
 	}
@@ -199,6 +205,80 @@ func (s *EgressNATSpec) Validate() error {
 	}
 	if bs < 64 || bs > 4096 || bs&(bs-1) != 0 {
 		return fmt.Errorf("blockSize %d must be a power of two in [64,4096]", bs)
+	}
+	return nil
+}
+
+// EffectiveAnnounceMode returns spec.announce.mode with the default (Builtin).
+func (s *EgressNATSpec) EffectiveAnnounceMode() AnnounceMode {
+	if s.Announce == nil || s.Announce.Mode == "" {
+		return AnnounceBuiltin
+	}
+	return s.Announce.Mode
+}
+
+// ServiceAnnounceOrEmpty returns spec.announce.service (never nil).
+func (s *EgressNATSpec) ServiceAnnounceOrEmpty() ServiceAnnounce {
+	if s.Announce == nil || s.Announce.Service == nil {
+		return ServiceAnnounce{}
+	}
+	return *s.Announce.Service
+}
+
+// EffectiveExternalTrafficPolicy returns the Service's externalTrafficPolicy
+// with the default (Local).
+func (s ServiceAnnounce) EffectiveExternalTrafficPolicy() string {
+	if s.ExternalTrafficPolicy == "" {
+		return "Local"
+	}
+	return s.ExternalTrafficPolicy
+}
+
+// AssignedEgressIPs returns, per family, whether the egress IP is listed in
+// status.loadBalancer.ingressIPs (announce mode Service).
+func (e *EgressNAT) AssignedEgressIPs() map[Family]bool {
+	out := map[Family]bool{}
+	ips, err := e.Spec.ParseEgressIPs()
+	if err != nil || e.Status.LoadBalancer == nil {
+		return out
+	}
+	for _, raw := range e.Status.LoadBalancer.IngressIPs {
+		a, err := netip.ParseAddr(raw)
+		if err != nil {
+			continue
+		}
+		a = a.Unmap()
+		if want, ok := ips[FamilyOf(a)]; ok && want == a {
+			out[FamilyOf(a)] = true
+		}
+	}
+	return out
+}
+
+func validateAnnounce(s *EgressNATSpec) error {
+	switch s.EffectiveAnnounceMode() {
+	case AnnounceBuiltin, AnnounceService:
+	default:
+		return fmt.Errorf("invalid announce.mode %q (want Builtin or Service)", s.Announce.Mode)
+	}
+	sa := s.ServiceAnnounceOrEmpty()
+	switch sa.EffectiveExternalTrafficPolicy() {
+	case "Local", "Cluster":
+	default:
+		return fmt.Errorf("invalid announce.service.externalTrafficPolicy %q (want Local or Cluster)", sa.ExternalTrafficPolicy)
+	}
+	ips, _ := s.ParseEgressIPs()
+	switch sa.IPFamilyPolicy {
+	case "", "PreferDualStack", "RequireDualStack":
+	case "SingleStack":
+		if len(ips) > 1 {
+			return fmt.Errorf("announce.service.ipFamilyPolicy SingleStack cannot carry two egress IPs")
+		}
+	default:
+		return fmt.Errorf("invalid announce.service.ipFamilyPolicy %q", sa.IPFamilyPolicy)
+	}
+	if sa.IPFamilyPolicy == "RequireDualStack" && len(ips) < 2 {
+		return fmt.Errorf("announce.service.ipFamilyPolicy RequireDualStack needs two egress IPs")
 	}
 	return nil
 }

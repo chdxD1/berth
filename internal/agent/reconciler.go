@@ -39,6 +39,11 @@ type Config struct {
 	ShrinkThreshold float64
 	DrainGrace      time.Duration
 	MaxClaimTries   int // Create attempts per claim step
+	// SteerGrace: announce mode Service, how long a node keeps steering an
+	// egress IP after it stopped being eligible (gatewayNodeSelector) or the
+	// address stopped being assigned, while the load-balancer implementation
+	// withdraws the announcement.
+	SteerGrace time.Duration
 }
 
 // DefaultConfig returns the documented defaults.
@@ -51,6 +56,7 @@ func DefaultConfig() Config {
 		ShrinkThreshold: 0.3,
 		DrainGrace:      60 * time.Second,
 		MaxClaimTries:   8,
+		SteerGrace:      10 * time.Second,
 	}
 }
 
@@ -97,6 +103,9 @@ type Reconciler struct {
 	knownFam    map[famKey]bool      // egress/family pairs with metric series
 	knownEgress map[string]bool      // egresses with metric series
 	usageOK     map[famKey]time.Time // last successful usage sample
+	// lastSteer: announce mode Service, last sync at which the node had to
+	// steer the egress/family (SteerGrace)
+	lastSteer map[famKey]time.Time
 }
 
 // registryGrace: a registered pod that the informer does not know yet is
@@ -261,9 +270,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		if e.DeletionTimestamp != nil || e.Spec.Validate() != nil {
 			continue
 		}
-		if labels.SelectorFromSet(e.Spec.GatewayNodeSelector).Matches(labels.Set(node.Labels)) {
+		if labels.SelectorFromSet(e.Spec.GatewayNodeSelector).Matches(labels.Set(node.Labels)) && node.DeletionTimestamp == nil {
 			eligible[e.Name] = true
-			wanted = append(wanted, e.Name)
+			// announce mode Service: no election, every eligible node steers
+			if e.Spec.EffectiveAnnounceMode() == egressv1.AnnounceBuiltin {
+				wanted = append(wanted, e.Name)
+			}
 		}
 	}
 	r.Elector.Sync(ctx, wanted)
@@ -300,6 +312,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 
 	r.publishMetrics(snap, byName)
+	for k := range r.lastSteer {
+		if byName[k.egress] == nil {
+			delete(r.lastSteer, k)
+		}
+	}
 
 	// 5. Dataplane.
 	st = dataplane.Normalize(st)
@@ -548,8 +565,35 @@ func (r *Reconciler) syncEgress(ctx context.Context, e *egressv1.EgressNAT, node
 	minP, maxP, bs := e.Spec.EffectiveRange()
 	cfg := alloc.Config{Min: minP, Max: maxP, BlockSize: bs}
 
-	isGW := eligible && r.Elector.IsLeader(e.Name)
+	service := e.Spec.EffectiveAnnounceMode() == egressv1.AnnounceService
+	isGW := !service && eligible && r.Elector.IsLeader(e.Name)
+	// steer[fam]: this node steers return traffic of the family (Builtin: it
+	// holds the lease; Service: it is eligible and the address is assigned)
+	steer := map[egressv1.Family]bool{}
+	assigned := e.AssignedEgressIPs()
+	for fam := range ips {
+		k := famKey{e.Name, fam}
+		if !service {
+			steer[fam] = isGW
+			delete(r.lastSteer, k)
+			continue
+		}
+		if eligible && assigned[fam] {
+			if r.lastSteer == nil {
+				r.lastSteer = map[famKey]time.Time{}
+			}
+			r.lastSteer[k] = now
+			steer[fam] = true
+		} else if t, ok := r.lastSteer[k]; ok && now.Sub(t) < r.Cfg.SteerGrace {
+			steer[fam] = true // withdrawing: keep steering for a while
+		} else {
+			delete(r.lastSteer, k)
+		}
+	}
 	snap.gateway[e.Name] = isGW
+	for _, v := range steer {
+		snap.gateway[e.Name] = snap.gateway[e.Name] || v
+	}
 	if err := r.syncGatewayStatus(ctx, e, node.Name, isGW); err != nil {
 		apiErrs = append(apiErrs, err)
 	}
@@ -684,7 +728,7 @@ func (r *Reconciler) syncEgress(ctx context.Context, e *egressv1.EgressNAT, node
 			}
 		}
 
-		fs := dataplane.FamilyState{Family: famNum(fam), EgressIP: ip, LocalPodIPs: local, IsGateway: isGW, OnUnavailable: policyOf(e)}
+		fs := dataplane.FamilyState{Family: famNum(fam), EgressIP: ip, LocalPodIPs: local, IsGateway: steer[fam], ServiceMode: service, OnUnavailable: policyOf(e)}
 		for _, b := range own {
 			if removed[int(b.Spec.Start)] {
 				continue
@@ -695,7 +739,7 @@ func (r *Reconciler) syncEgress(ctx context.Context, e *egressv1.EgressNAT, node
 				fs.DrainingBlocks = append(fs.DrainingBlocks, toRange(b))
 			}
 		}
-		if isGW {
+		if steer[fam] {
 			for _, b := range remote {
 				na, err1 := netip.ParseAddr(b.Spec.NodeAddress)
 				ns, err2 := netip.ParseAddr(b.Spec.NodeSID)
@@ -726,7 +770,7 @@ func (r *Reconciler) syncEgress(ctx context.Context, e *egressv1.EgressNAT, node
 				fsnap.draining++
 			}
 		}
-		if isGW {
+		if steer[fam] {
 			nodesSeen := map[string]bool{}
 			for _, rb := range fs.RemoteBlocks {
 				nodesSeen[rb.NodeName] = true
@@ -737,7 +781,7 @@ func (r *Reconciler) syncEgress(ctx context.Context, e *egressv1.EgressNAT, node
 		snap.fams = append(snap.fams, fsnap)
 		fs.Destinations = egressv1.PrefixesOfFamily(destinations, fam)
 		fs.BypassCIDRs = egressv1.PrefixesOfFamily(bypass, fam)
-		if len(fs.LocalPodIPs) > 0 || len(fs.ActiveBlocks) > 0 || len(fs.DrainingBlocks) > 0 || isGW {
+		if len(fs.LocalPodIPs) > 0 || len(fs.ActiveBlocks) > 0 || len(fs.DrainingBlocks) > 0 || steer[fam] {
 			es.Families = append(es.Families, fs)
 		}
 	}

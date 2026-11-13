@@ -4,24 +4,33 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
@@ -36,9 +45,30 @@ type Reconciler struct {
 	Period   time.Duration // periodic resync, default 60s
 	// M holds the metrics (default: private, unregistered; Setup registers one).
 	M *Metrics
+	// Namespace is where the Services of announce mode Service (and the
+	// agent pods) live; "" disables announce mode Service (tests).
+	Namespace string
+	// AgentSelector selects the berth agent pods in Namespace (default
+	// app.kubernetes.io/name=berth-agent).
+	AgentSelector labels.Selector
 
 	mOnce sync.Once
 }
+
+// DefaultAgentSelector selects the agent pods of config/agent-daemonset.yaml.
+var DefaultAgentSelector = labels.SelectorFromSet(labels.Set{"app.kubernetes.io/name": "berth-agent"})
+
+func (r *Reconciler) agentSelector() labels.Selector {
+	if r.AgentSelector == nil {
+		return DefaultAgentSelector
+	}
+	return r.AgentSelector
+}
+
+// errRequeue: an object was deleted to be re-created; reconcile again soon.
+var errRequeue = errors.New("requeue")
+
+func joinErrs(errs []error) error { return errors.Join(errs...) }
 
 func (r *Reconciler) metrics() *Metrics {
 	r.mOnce.Do(func() {
@@ -54,25 +84,75 @@ func AddToScheme(s *runtime.Scheme) error {
 	if err := corev1.AddToScheme(s); err != nil {
 		return err
 	}
+	if err := discoveryv1.AddToScheme(s); err != nil {
+		return err
+	}
 	return egressv1.AddToScheme(s)
 }
 
-// Setup registers the controller with the manager.
-func Setup(mgr ctrl.Manager) error {
+// CacheOptions restricts the controller's informers for Services,
+// EndpointSlices and Pods (agent pods) to its namespace.
+func CacheOptions(ns string) cache.Options {
+	inNS := map[string]cache.Config{ns: {}}
+	return cache.Options{ByObject: map[client.Object]cache.ByObject{
+		&corev1.Service{}:            {Namespaces: inNS},
+		&discoveryv1.EndpointSlice{}: {Namespaces: inNS},
+		&corev1.Pod{}:                {Namespaces: inNS, Label: DefaultAgentSelector},
+	}}
+}
+
+// Setup registers the controller with the manager. ns is the namespace of
+// the generated Services and of the agent pods (see CacheOptions).
+func Setup(mgr ctrl.Manager, ns string) error {
 	m := NewMetrics()
 	if err := m.Register(metrics.Registry); err != nil {
 		return err
 	}
-	r := &Reconciler{Client: mgr.GetClient(), Recorder: mgr.GetEventRecorderFor("berth-controller"), M: m}
+	r := &Reconciler{Client: mgr.GetClient(), Recorder: mgr.GetEventRecorderFor("berth-controller"), M: m, Namespace: ns}
 	toKey := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{{}}
 	})
+	// agent pods: only readiness changes matter (endpoint conditions)
+	podReady := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		o, ok1 := e.ObjectOld.(*corev1.Pod)
+		n, ok2 := e.ObjectNew.(*corev1.Pod)
+		return !ok1 || !ok2 || podIsReady(o) != podIsReady(n) || o.Spec.NodeName != n.Spec.NodeName || (o.DeletionTimestamp == nil) != (n.DeletionTimestamp == nil)
+	}}
+	// nodes: labels (gatewayNodeSelector), addresses, readiness, deletion;
+	// not the heartbeats
+	nodeChange := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		o, ok1 := e.ObjectOld.(*corev1.Node)
+		n, ok2 := e.ObjectNew.(*corev1.Node)
+		return !ok1 || !ok2 || !equality.Semantic.DeepEqual(o.Labels, n.Labels) || !equality.Semantic.DeepEqual(o.Status.Addresses, n.Status.Addresses) ||
+			nodeIsReady(o) != nodeIsReady(n) || (o.DeletionTimestamp == nil) != (n.DeletionTimestamp == nil)
+	}}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("egressnat").
 		Watches(&egressv1.EgressNAT{}, toKey).
 		Watches(&egressv1.PortBlock{}, toKey).
-		Watches(&corev1.Node{}, toKey).
+		Watches(&corev1.Node{}, toKey, builder.WithPredicates(nodeChange)).
+		Watches(&corev1.Service{}, toKey).
+		Watches(&discoveryv1.EndpointSlice{}, toKey).
+		Watches(&corev1.Pod{}, toKey, builder.WithPredicates(podReady)).
 		Complete(r)
+}
+
+func podIsReady(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+func nodeIsReady(n *corev1.Node) bool {
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 func (r *Reconciler) event(obj client.Object, typ, reason, format string, args ...any) {
@@ -208,9 +288,41 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 	}
 
+	// Announce mode Service: Services and EndpointSlices.
+	var errs []error
+	svcs := map[string]*svcResult{}
+	if r.Namespace != "" {
+		var agentReady map[string]bool
+		keep := map[string]bool{}
+		for i := range egresses.Items {
+			e := &egresses.Items[i]
+			if e.DeletionTimestamp != nil || e.Spec.Validate() != nil || e.Spec.EffectiveAnnounceMode() != egressv1.AnnounceService {
+				continue
+			}
+			if agentReady == nil {
+				var err error
+				if agentReady, err = r.agentReadiness(ctx); err != nil {
+					return res, err
+				}
+			}
+			keep[ServiceName(e.Name)] = true
+			sr, err := r.ensureService(ctx, e, nodeList.Items, agentReady)
+			svcs[e.Name] = &sr
+			switch {
+			case errors.Is(err, errRequeue):
+				res.RequeueAfter = time.Second
+			case err != nil:
+				errs = append(errs, fmt.Errorf("egressnat %s: %w", e.Name, err))
+				r.event(e, corev1.EventTypeWarning, "ServiceError", "%v", err)
+			}
+		}
+		if err := r.deleteStaleServices(ctx, keep); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	// Status.
 	overlaps := DestinationOverlaps(egresses.Items)
-	var errs []error
 	var snap []egressSnap
 	for i := range egresses.Items {
 		e := &egresses.Items[i]
@@ -218,15 +330,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 			continue
 		}
 		v4, v6 := survivors2(survivors[grpKey{e.Name, egressv1.FamilyIPv4}], deleted), survivors2(survivors[grpKey{e.Name, egressv1.FamilyIPv6}], deleted)
-		snap = append(snap, r.snapshot(e, survivors, deleted, nodes, overlaps[e.Name] != ""))
-		if err := r.updateStatus(ctx, e, v4, v6, nodes, overlaps[e.Name]); err != nil {
+		if err := r.updateStatus(ctx, e, v4, v6, nodes, overlaps[e.Name], svcs[e.Name]); err != nil {
 			errs = append(errs, err)
 		}
+		snap = append(snap, r.snapshot(e, survivors, deleted, nodes, overlaps[e.Name] != ""))
 	}
 	sortSnap(snap)
 	r.metrics().publish(snap)
 	if len(errs) > 0 {
-		return res, fmt.Errorf("status update: %v", errs)
+		return res, fmt.Errorf("reconcile: %w", errors.Join(errs...))
 	}
 	return res, nil
 }
@@ -235,7 +347,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 // status is derived from; the status itself is not read back).
 func (r *Reconciler) snapshot(e *egressv1.EgressNAT, survivors map[grpKey][]*egressv1.PortBlock, deleted map[string]bool, nodes map[string]bool, overlap bool) egressSnap {
 	s := egressSnap{name: e.Name, valid: e.Spec.Validate() == nil, overlap: overlap,
-		gateway: e.Status.GatewayNode != "" && nodes[e.Status.GatewayNode]}
+		gateway: e.Status.GatewayNode != "" && nodes[e.Status.GatewayNode],
+		mode:    string(e.Spec.EffectiveAnnounceMode()), steering: len(e.Status.SteeringNodes)}
+	if s.valid && e.Spec.EffectiveAnnounceMode() == egressv1.AnnounceService {
+		s.lbAssigned = map[string]bool{}
+		ips, _ := e.Spec.ParseEgressIPs()
+		as := e.AssignedEgressIPs()
+		for f := range ips {
+			s.lbAssigned[string(f)] = as[f]
+		}
+	}
 	if !s.valid {
 		s.overlap = false
 		return s
@@ -272,7 +393,7 @@ func survivors2(l []*egressv1.PortBlock, deleted map[string]bool) int {
 	return n
 }
 
-func (r *Reconciler) updateStatus(ctx context.Context, e *egressv1.EgressNAT, v4, v6 int, nodes map[string]bool, overlap string) error {
+func (r *Reconciler) updateStatus(ctx context.Context, e *egressv1.EgressNAT, v4, v6 int, nodes map[string]bool, overlap string, sr *svcResult) error {
 	orig := e.DeepCopy()
 	st := &e.Status
 
@@ -310,16 +431,26 @@ func (r *Reconciler) updateStatus(ctx context.Context, e *egressv1.EgressNAT, v4
 		}
 	}
 
-	gw := metav1.Condition{Type: egressv1.ConditionGatewayElected, ObservedGeneration: e.Generation}
-	switch {
-	case st.GatewayNode == "":
-		gw.Status, gw.Reason, gw.Message = metav1.ConditionFalse, "NoGateway", "no gateway node has been elected"
-	case !nodes[st.GatewayNode]:
-		gw.Status, gw.Reason, gw.Message = metav1.ConditionFalse, "GatewayNodeGone", "gateway node "+st.GatewayNode+" does not exist"
-	default:
-		gw.Status, gw.Reason, gw.Message = metav1.ConditionTrue, "Elected", "gateway node is "+st.GatewayNode
+	if validErr == nil && e.Spec.EffectiveAnnounceMode() == egressv1.AnnounceService && sr != nil {
+		r.serviceStatus(e, sr)
+	} else {
+		st.LoadBalancer = nil
+		meta.RemoveStatusCondition(&st.Conditions, egressv1.ConditionLoadBalancerAssigned)
+		st.SteeringNodes = nil
+		if st.GatewayNode != "" && nodes[st.GatewayNode] {
+			st.SteeringNodes = []string{st.GatewayNode}
+		}
+		gw := metav1.Condition{Type: egressv1.ConditionGatewayElected, ObservedGeneration: e.Generation}
+		switch {
+		case st.GatewayNode == "":
+			gw.Status, gw.Reason, gw.Message = metav1.ConditionFalse, "NoGateway", "no gateway node has been elected"
+		case !nodes[st.GatewayNode]:
+			gw.Status, gw.Reason, gw.Message = metav1.ConditionFalse, "GatewayNodeGone", "gateway node "+st.GatewayNode+" does not exist"
+		default:
+			gw.Status, gw.Reason, gw.Message = metav1.ConditionTrue, "Elected", "gateway node is "+st.GatewayNode
+		}
+		meta.SetStatusCondition(&st.Conditions, gw)
 	}
-	meta.SetStatusCondition(&st.Conditions, gw)
 
 	if equalStatus(&orig.Status, st) {
 		return nil
@@ -332,7 +463,64 @@ func (r *Reconciler) updateStatus(ctx context.Context, e *egressv1.EgressNAT, v4
 
 func equalStatus(a, b *egressv1.EgressNATStatus) bool {
 	return a.GatewayNode == b.GatewayNode && countEq(a.Blocks.IPv4, b.Blocks.IPv4) && countEq(a.Blocks.IPv6, b.Blocks.IPv6) &&
-		condsEq(a.Conditions, b.Conditions)
+		condsEq(a.Conditions, b.Conditions) && slices.Equal(a.SteeringNodes, b.SteeringNodes) &&
+		equality.Semantic.DeepEqual(a.LoadBalancer, b.LoadBalancer)
+}
+
+// serviceStatus fills the announce part of the status in mode Service and
+// emits an event when the LoadBalancerAssigned condition changes.
+func (r *Reconciler) serviceStatus(e *egressv1.EgressNAT, sr *svcResult) {
+	st := &e.Status
+	st.GatewayNode = ""
+	meta.RemoveStatusCondition(&st.Conditions, egressv1.ConditionGatewayElected)
+	st.LoadBalancer = &egressv1.LoadBalancerStatus{Service: sr.service, IngressIPs: sr.ingressIPs}
+	ips, _ := e.Spec.ParseEgressIPs()
+	assigned := e.AssignedEgressIPs()
+	var missing, have, foreign []string
+	for _, f := range familyOrder(ips) {
+		if assigned[f] {
+			have = append(have, ips[f].String())
+		} else {
+			missing = append(missing, ips[f].String())
+		}
+	}
+	for _, raw := range sr.ingressIPs {
+		a, err := netip.ParseAddr(raw)
+		if err != nil || ips[egressv1.FamilyOf(a)] != a.Unmap() {
+			foreign = append(foreign, raw)
+		}
+	}
+	st.SteeringNodes = nil
+	if len(have) > 0 {
+		st.SteeringNodes = sr.steering
+	}
+	c := metav1.Condition{Type: egressv1.ConditionLoadBalancerAssigned, ObservedGeneration: e.Generation}
+	switch {
+	case len(missing) == 0:
+		c.Status, c.Reason = metav1.ConditionTrue, "Assigned"
+		c.Message = fmt.Sprintf("Service %s has %s", sr.service, strings.Join(have, ", "))
+	case len(have) == 0:
+		c.Status, c.Reason = metav1.ConditionFalse, "Pending"
+		c.Message = fmt.Sprintf("the load-balancer implementation has not assigned %s to Service %s; return traffic is not steered", strings.Join(missing, ", "), sr.service)
+	default:
+		c.Status, c.Reason = metav1.ConditionFalse, "PartiallyAssigned"
+		c.Message = fmt.Sprintf("Service %s has %s but not %s; return traffic to %s is not steered", sr.service, strings.Join(have, ", "), strings.Join(missing, ", "), strings.Join(missing, ", "))
+	}
+	if len(foreign) > 0 {
+		c.Message += fmt.Sprintf("; the Service also has %s, which is not an egress IP and is not used", strings.Join(foreign, ", "))
+	}
+	if len(have) > 0 && len(st.SteeringNodes) == 0 {
+		c.Message += "; no node of gatewayNodeSelector with a ready berth agent"
+	}
+	old := meta.FindStatusCondition(st.Conditions, c.Type)
+	if old == nil || old.Status != c.Status || old.Message != c.Message {
+		if c.Status == metav1.ConditionTrue {
+			r.event(e, corev1.EventTypeNormal, "LoadBalancerAssigned", "%s", c.Message)
+		} else {
+			r.event(e, corev1.EventTypeWarning, "LoadBalancerNotAssigned", "%s", c.Message)
+		}
+	}
+	meta.SetStatusCondition(&st.Conditions, c)
 }
 
 func countEq(a, b *egressv1.BlockCount) bool {

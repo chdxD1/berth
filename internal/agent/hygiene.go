@@ -172,6 +172,22 @@ func (r *Reconciler) observeCounters(ctx context.Context, st dataplane.State, by
 	for _, e := range st.Egresses {
 		for _, f := range e.Families {
 			fam := fmt.Sprintf("IPv%d", f.Family)
+			if f.ServiceMode {
+				for kind, result := range map[string]string{dataplane.CounterRx: "received", dataplane.CounterLocal: "local", dataplane.CounterUnsteered: "dropped"} {
+					name := dataplane.CounterName(kind, f.Family, e.Name)
+					v, ok := cur[name]
+					if !ok {
+						continue
+					}
+					c := steeringPackets.WithLabelValues(e.Name, fam, result)
+					// new or re-created counter: everything it counted is new
+					if p, had := prev[name]; had && v >= p {
+						c.Add(float64(v - p))
+					} else {
+						c.Add(float64(v))
+					}
+				}
+			}
 			for _, kind := range []string{dataplane.CounterDrop, dataplane.CounterHold} {
 				name := dataplane.CounterName(kind, f.Family, e.Name)
 				v, ok := cur[name]

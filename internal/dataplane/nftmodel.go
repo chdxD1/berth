@@ -53,6 +53,10 @@ const (
 	nftNatSnat             = 0   // NFT_NAT_SNAT
 	natRangeProtoSpecified = 0x2 // NF_NAT_RANGE_PROTO_SPECIFIED
 
+	nftFibResultAddrType = 3 // NFT_FIB_RESULT_ADDRTYPE
+	nftFibFlagDaddr      = 2 // NFTA_FIB_F_DADDR
+	rtnLocal             = 2 // RTN_LOCAL
+
 	nftNumgenInc     = 0 // NFT_NG_INCREMENTAL
 	nftObjectCounter = 1 // NFT_OBJECT_COUNTER
 
@@ -169,8 +173,8 @@ type nftRule struct {
 // nftExpr is one rule expression. Which fields are used depends on Op; the
 // set mirrors what the kernel stores for each expression type.
 type nftExpr struct {
-	Op       string // meta metaset ct payload cmp bitwise lookup imm verdict nat numgen objref queue notrack
-	Key      uint32 // meta/ct key, payload base, cmp op, nat type, numgen type, objref type
+	Op       string // meta metaset ct payload cmp bitwise lookup imm verdict nat numgen objref queue notrack fib
+	Key      uint32 // meta/ct key, payload base, cmp op, nat type, numgen type, objref type, fib result
 	Reg      uint32 // source register (lookup, cmp, bitwise, metaset), dest register (meta, ct, payload, imm, numgen)
 	Dreg     uint32 // bitwise destination; lookup destination (with Map; 0 = verdict)
 	Off, Len uint32 // payload offset/length, bitwise length
@@ -183,7 +187,7 @@ type nftExpr struct {
 	Verdict  *nftVerdict // verdict
 	Family   uint32      // nat
 	NatRegs  [4]uint32   // nat: addr_min, addr_max, proto_min, proto_max (0 = absent)
-	Flags    uint32      // nat flags, queue flags
+	Flags    uint32      // nat flags, queue flags, fib flags
 	Num      uint32      // queue num, numgen modulus
 	Total    uint32      // queue total
 	NumgenOf uint32      // numgen offset
@@ -261,6 +265,8 @@ func (e nftExpr) String() string {
 		return fmt.Sprintf("queue num %d total %d flags %#x", e.Num, e.Total, e.Flags)
 	case "notrack":
 		return "notrack"
+	case "fib":
+		return fmt.Sprintf("fib flags %#x result %d => reg %d", e.Flags, e.Key, e.Reg)
 	}
 	return "unknown " + e.Op
 }
@@ -814,6 +820,11 @@ func xMarkSet(and, or uint32) []nftExpr {
 		{Op: "bitwise", Reg: nftReg1, Dreg: nftReg1, Len: 4, Data: hostU32(and), Xor: hostU32(or)},
 		{Op: "metaset", Key: nftMetaMark, Reg: nftReg1},
 	}
+}
+
+// xFibDaddrLocal is `fib daddr type local`.
+func xFibDaddrLocal() []nftExpr {
+	return []nftExpr{{Op: "fib", Key: nftFibResultAddrType, Flags: nftFibFlagDaddr, Reg: nftReg1}, xCmp(nftCmpEq, hostU32(rtnLocal))}
 }
 
 func xQueue(num uint16) nftExpr { return nftExpr{Op: "queue", Num: uint32(num), Total: 1} }

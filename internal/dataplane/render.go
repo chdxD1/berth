@@ -55,6 +55,15 @@ const (
 	VRFRulePref = 900
 	// GatewayRulePref is the priority of the gateway's fwmark rules.
 	GatewayRulePref = 100
+	// ServiceRulePref is the priority of the fwmark rules on a node that
+	// steers for an egress in announce mode Service. The egress IP may be a
+	// local address there (kube-vip binds the VIP, kube-proxy IPVS binds every
+	// LoadBalancer IP to kube-ipvs0), and the "lookup local" rule (priority 0)
+	// would then deliver steered packets locally. The rules therefore sit at
+	// priority 0 and the dataplane keeps the local rule of priority 0 after
+	// them (see Desired.SteerBeforeLocal). Only packets carrying a steering
+	// mark match them.
+	ServiceRulePref = 0
 
 	// DefaultMarkMask is the default fwmark mask reserved for gateway steering.
 	// Only bits inside the mask are ever set or matched, so marks of other
@@ -237,13 +246,16 @@ type Sysctl struct{ Path, Value string }
 // Desired is the complete rendered dataplane of one node.
 type Desired struct {
 	Source  bool // source-node role (has blocks)
-	Gateway bool // gateway role for at least one egress IP
-	Remotes []RemoteNode
-	Links   []Link
-	Sysctls []Sysctl
-	Routes  []Route
-	Rules   []Rule
-	Proxies []Proxy
+	Gateway bool // steering role for at least one egress IP (attracting it too unless ServiceMode)
+	// SteerBeforeLocal: the fwmark rules (priority ServiceRulePref) must be
+	// evaluated before any "lookup local" rule of the same priority.
+	SteerBeforeLocal bool
+	Remotes          []RemoteNode
+	Links            []Link
+	Sysctls          []Sysctl
+	Routes           []Route
+	Rules            []Rule
+	Proxies          []Proxy
 	// Table is the agent's nftables table (nil = the table must not exist),
 	// programmed over netlink; NFT is the same table in nft syntax (logs,
 	// tests).
@@ -261,6 +273,7 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 		return Desired{}, err
 	}
 	var d Desired
+	attract, serviceSteer := false, false
 	for _, e := range s.Egresses {
 		for _, f := range e.Families {
 			if len(f.ActiveBlocks) > 0 || len(f.DrainingBlocks) > 0 {
@@ -268,6 +281,11 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 			}
 			if f.IsGateway {
 				d.Gateway = true
+				if f.ServiceMode {
+					serviceSteer = true
+				} else {
+					attract = true
+				}
 			}
 		}
 	}
@@ -297,13 +315,15 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 			d.Rules = append(d.Rules, Rule{Family: fam, Pref: VRFRulePref, IIF: VRFDev, Table: 254})
 		}
 	}
-	if d.Gateway {
+	if attract {
 		d.Links = append(d.Links, Link{Name: EIPDev, Kind: "dummy"})
 		sysctls["net/ipv4/conf/all/send_redirects"] = "0"
+	}
+	if d.Gateway {
 		seen := map[netip.Addr]bool{}
 		for _, e := range s.Egresses {
 			for _, f := range e.Families {
-				if !f.IsGateway || seen[f.EgressIP] {
+				if !f.IsGateway || f.ServiceMode || seen[f.EgressIP] {
 					continue
 				}
 				seen[f.EgressIP] = true
@@ -326,6 +346,10 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 			}
 		}
 		if len(remotes) > 0 {
+			pref := GatewayRulePref
+			if serviceSteer {
+				pref = ServiceRulePref
+			}
 			mtu := 0
 			if facts.DefaultDev6 != "" {
 				if l, ok := facts.link(facts.DefaultDev6); ok && l.MTU > TunnelOverhead {
@@ -347,9 +371,10 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 				v6.Family, v6.Table, v6.Dst = 6, r.Table, netip.MustParsePrefix("::/0")
 				d.Routes = append(d.Routes, v4, v6)
 				for _, fam := range []int{4, 6} {
-					d.Rules = append(d.Rules, Rule{Family: fam, Pref: GatewayRulePref, Mark: r.Mark, MarkMask: opt.MarkMask, Table: r.Table})
+					d.Rules = append(d.Rules, Rule{Family: fam, Pref: pref, Mark: r.Mark, MarkMask: opt.MarkMask, Table: r.Table})
 				}
 			}
+			d.SteerBeforeLocal = serviceSteer
 		}
 	}
 	for k, v := range sysctls {
@@ -493,6 +518,16 @@ const (
 	CounterDrop = "drop"
 	// CounterHold counts packets queued to the agent (policy Hold).
 	CounterHold = "hold"
+	// CounterRx counts packets to the egress IP received by a node that
+	// steers for it in announce mode Service.
+	CounterRx = "rx"
+	// CounterLocal counts those of them for a block of this node (handed to
+	// local conntrack instead of steered).
+	CounterLocal = "local"
+	// CounterUnsteered counts those of them that were dropped: no block
+	// matches (port outside every block, another protocol, an unsolicited
+	// connection to an own block).
+	CounterUnsteered = "unsteered"
 )
 
 // CounterName is the nft name of the per-egress counter of a kind.
@@ -551,6 +586,24 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 	var chains nftWriter // per egress/family SNAT and guard chains
 	var regular []*nftChain
 	var steers []steer // per (egress, family) with remote blocks
+	// announce mode Service: per (egress, family) dispatch of everything sent
+	// to the egress IP
+	type svcSteer struct {
+		egress string
+		fam    int
+		eip    netip.Addr
+		remote []RemoteBlock
+		own    []PortRange
+	}
+	var svcs []svcSteer
+	// announce mode Service: egress IPs whose unsolicited packets are dropped
+	// in the forward hook (steering and source nodes)
+	type sinkIP struct {
+		egress string
+		fam    int
+		eip    netip.Addr
+	}
+	var sinks []sinkIP
 	var counters []CounterRef
 	source, gateway, pods := false, false, false
 	for i, e := range s.Egresses {
@@ -564,7 +617,26 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 			for _, k := range []string{CounterDrop, CounterHold} {
 				counters = append(counters, CounterRef{Name: counterName(k, f.Family, e.Name), Egress: e.Name, Family: f.Family, Kind: k})
 			}
-			if f.IsGateway {
+			if f.ServiceMode && (f.IsGateway || len(f.ActiveBlocks) > 0 || len(f.DrainingBlocks) > 0) {
+				sinks = append(sinks, sinkIP{e.Name, f.Family, f.EgressIP})
+				if !f.IsGateway {
+					counters = append(counters, CounterRef{Name: counterName(CounterUnsteered, f.Family, e.Name), Egress: e.Name, Family: f.Family, Kind: CounterUnsteered})
+				}
+			}
+			if f.IsGateway && f.ServiceMode {
+				gateway = true
+				for _, k := range []string{CounterRx, CounterLocal, CounterUnsteered} {
+					counters = append(counters, CounterRef{Name: counterName(k, f.Family, e.Name), Egress: e.Name, Family: f.Family, Kind: k})
+				}
+				sv := svcSteer{egress: e.Name, fam: f.Family, eip: f.EgressIP}
+				for _, rb := range f.RemoteBlocks {
+					if rb.NodeName != s.NodeName {
+						sv.remote = append(sv.remote, rb)
+					}
+				}
+				sv.own = append(slices.Clone(f.ActiveBlocks), f.DrainingBlocks...)
+				svcs = append(svcs, sv)
+			} else if f.IsGateway {
 				gateway = true
 				var rbs []RemoteBlock
 				for _, rb := range f.RemoteBlocks {
@@ -769,6 +841,21 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 	}
 	baseChain("sid_watch", &nftBase{Type: "filter", Hook: nfInetPrerouting, Prio: nftPrioRaw, Policy: nfAccept},
 		"type filter hook prerouting priority raw; policy accept;", sidRules)
+	// announce mode Service: a packet to the egress IP that is forwarded
+	// although it is neither steered (untracked) nor a reply de-NATed to a
+	// pod is an unsolicited connection to a block of this node (received
+	// directly, or steered here by another node); without this it would be
+	// routed back upstream
+	for _, sv := range sinks {
+		ipKw := "ip"
+		if sv.fam == 6 {
+			ipKw = "ip6"
+		}
+		cn := counterName(CounterUnsteered, sv.fam, sv.egress)
+		guard = append(guard, nftRule{Text: fmt.Sprintf("%s daddr %s ct state { new, invalid } counter name \"%s\" drop", ipKw, sv.eip, cn),
+			Exprs: slices.Concat(xNfproto(sv.fam), []nftExpr{xAddr(sv.fam, false), xCmp(nftCmpEq, addrBytes(sv.eip))},
+				xCtStateIn(ctStateInvalid, ctStateNew), []nftExpr{xObjref(cn), xVerdict(nfDrop, "")})})
+	}
 	body.f(1, "# leak guard (forward, before nat): drop or hold what must not leave un-NATed")
 	baseChain("guard", &nftBase{Type: "filter", Hook: nfInetForward, Prio: nftPrioFilter + 10, Policy: nfAccept},
 		"type filter hook forward priority filter + 10; policy accept;", guard)
@@ -777,8 +864,8 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 		"type nat hook postrouting priority srcnat - 10; policy accept;", post)
 
 	var rules []nftRule
-	if len(steers) > 0 {
-		remoteByName := map[string]RemoteNode{}
+	remoteByName := map[string]RemoteNode{}
+	if len(remotes) > 0 {
 		for _, r := range remotes {
 			remoteByName[r.Name] = r
 			c := newChain(fmt.Sprintf("to_n%d", r.Slot), nil)
@@ -796,6 +883,8 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 			}
 			body.f(1, "}")
 		}
+	}
+	{
 		for i, st := range steers {
 			elems := joinMap(st.blocks, func(rb RemoteBlock) string {
 				return fmt.Sprintf("%s : jump to_n%d", rangeElem(rb.Range), remoteByName[rb.NodeName].Slot)
@@ -866,6 +955,116 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 						Exprs: dst(xCmp(nftCmpEq, []byte{58}), th(0, 1), icmpErr(), th(14, 1), xCmp(nftCmpEq, []byte{58}), th(48, 1), xCmp(nftCmpEq, []byte{128}), th(52, 2), errMap())})
 			}
 		}
+	}
+	for i, sv := range svcs {
+		pfx := fmt.Sprintf("x%d_v%d", i, sv.fam)
+		ownChain := pfx + "_own"
+		rx, loc, uns := counterName(CounterRx, sv.fam, sv.egress), counterName(CounterLocal, sv.fam, sv.egress), counterName(CounterUnsteered, sv.fam, sv.egress)
+		type elem struct {
+			r     PortRange
+			chain string
+		}
+		var es []elem
+		for _, rb := range sv.remote {
+			if rn, ok := remoteByName[rb.NodeName]; ok {
+				es = append(es, elem{rb.Range, fmt.Sprintf("to_n%d", rn.Slot)})
+			}
+		}
+		for _, r := range sv.own {
+			es = append(es, elem{r, ownChain})
+		}
+		slices.SortFunc(es, func(a, b elem) int { return cmpRange(a.r, b.r) })
+		elemText := joinMap(es, func(x elem) string { return rangeElem(x.r) + " : jump " + x.chain })
+		portMap := func(name string, keyType uint32, anon bool) *nftSet {
+			m := &nftSet{Name: name, Flags: nftSetInterval | nftSetMap, KeyType: keyType, KeyLen: 2, Verdict: true}
+			if anon {
+				m.Flags |= nftSetAnonymous | nftSetConstant
+			}
+			for _, x := range es {
+				m.Elems = append(m.Elems, nftElem{Key: be16(x.r.Start), KeyEnd: be16(x.r.End), Verdict: &nftVerdict{Code: nftJump, Chain: x.chain}})
+			}
+			return m
+		}
+		ipKw := "ip"
+		if sv.fam == 6 {
+			ipKw = "ip6"
+		}
+		eip := sv.eip.String()
+		dst := func(l4 ...nftExpr) []nftExpr {
+			return slices.Concat(xNfproto(sv.fam), []nftExpr{xAddr(sv.fam, false), xCmp(nftCmpEq, addrBytes(sv.eip)), xMeta(nftMetaL4proto)}, l4)
+		}
+		daddr := slices.Concat(xNfproto(sv.fam), []nftExpr{xAddr(sv.fam, false), xCmp(nftCmpEq, addrBytes(sv.eip))})
+		th := func(off, l uint32) nftExpr { return xPayload(nftPayloadTransport, off, l) }
+		errMap := func() nftExpr { return xLookupAnon(portMap("", nftTypeInteger, true), true, false) }
+
+		own := newChain(ownChain, nil)
+		own.Rules = []nftRule{{Text: fmt.Sprintf("counter name \"%s\" accept", loc), Exprs: []nftExpr{xObjref(loc), xVerdict(nfAccept, "")}}}
+		x := newChain(pfx, nil)
+		x.Rules = append(x.Rules, nftRule{Text: fmt.Sprintf("%s daddr %s counter name \"%s\"", ipKw, eip, rx), Exprs: append(slices.Clone(daddr), xObjref(rx))})
+		if len(es) > 0 {
+			body.f(1, "# egress %s IPv%d (announce mode Service): blocks by destination port / echo id", sv.egress, sv.fam)
+			body.f(1, "map %s_l4 {", pfx)
+			body.f(2, "typeof th dport : verdict")
+			body.f(2, "flags interval")
+			body.f(2, "elements = { %s }", elemText)
+			body.f(1, "}")
+			body.f(1, "map %s_echo {", pfx)
+			body.f(2, "typeof icmp id : verdict")
+			body.f(2, "flags interval")
+			body.f(2, "elements = { %s }", elemText)
+			body.f(1, "}")
+			tbl.Sets = append(tbl.Sets, portMap(pfx+"_l4", nftTypeInetService, false), portMap(pfx+"_echo", nftTypeInetService, false))
+			if sv.fam == 4 {
+				x.Rules = append(x.Rules,
+					nftRule{Text: fmt.Sprintf("ip daddr %s meta l4proto { tcp, udp, sctp } th dport vmap @%s_l4", eip, pfx),
+						Exprs: dst(xLookupAnon(l4protoSet(4, false), false, false), th(2, 2), xLookupNamed(pfx+"_l4", true))},
+					nftRule{Text: fmt.Sprintf("ip daddr %s icmp type echo-reply icmp id vmap @%s_echo", eip, pfx),
+						Exprs: dst(xCmp(nftCmpEq, []byte{1}), th(0, 1), xCmp(nftCmpEq, []byte{0}), th(4, 2), xLookupNamed(pfx+"_echo", true))},
+					nftRule{Text: fmt.Sprintf("ip daddr %s icmp type { destination-unreachable, time-exceeded, parameter-problem } @th,64,8 0x45 @th,136,8 { 6, 17, 132 } @th,224,16 vmap { %s }", eip, elemText),
+						Exprs: dst(xCmp(nftCmpEq, []byte{1}), th(0, 1), xLookupAnon(anonSet(nftTypeICMPType, 1, byteKeys(3, 11, 12)...), false, false), th(8, 1), xCmp(nftCmpEq, []byte{0x45}),
+							th(17, 1), xLookupAnon(anonSet(nftTypeInteger, 1, byteKeys(6, 17, 132)...), false, false), th(28, 2), errMap())},
+					nftRule{Text: fmt.Sprintf("ip daddr %s icmp type { destination-unreachable, time-exceeded, parameter-problem } @th,64,8 0x45 @th,136,8 1 @th,224,8 8 @th,256,16 vmap { %s }", eip, elemText),
+						Exprs: dst(xCmp(nftCmpEq, []byte{1}), th(0, 1), xLookupAnon(anonSet(nftTypeICMPType, 1, byteKeys(3, 11, 12)...), false, false), th(8, 1), xCmp(nftCmpEq, []byte{0x45}),
+							th(17, 1), xCmp(nftCmpEq, []byte{1}), th(28, 1), xCmp(nftCmpEq, []byte{8}), th(32, 2), errMap())})
+			} else {
+				icmpErr := func() nftExpr {
+					return xLookupAnon(anonSet(nftTypeICMPv6Type, 1, byteKeys(1, 2, 3, 4)...), false, false)
+				}
+				x.Rules = append(x.Rules,
+					nftRule{Text: fmt.Sprintf("ip6 daddr %s meta l4proto { tcp, udp, sctp } th dport vmap @%s_l4", eip, pfx),
+						Exprs: dst(xLookupAnon(l4protoSet(6, false), false, false), th(2, 2), xLookupNamed(pfx+"_l4", true))},
+					nftRule{Text: fmt.Sprintf("ip6 daddr %s icmpv6 type echo-reply icmpv6 id vmap @%s_echo", eip, pfx),
+						Exprs: dst(xCmp(nftCmpEq, []byte{58}), th(0, 1), xCmp(nftCmpEq, []byte{129}), th(4, 2), xLookupNamed(pfx+"_echo", true))},
+					nftRule{Text: fmt.Sprintf("ip6 daddr %s icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } @th,112,8 { 6, 17, 132 } @th,384,16 vmap { %s }", eip, elemText),
+						Exprs: dst(xCmp(nftCmpEq, []byte{58}), th(0, 1), icmpErr(), th(14, 1), xLookupAnon(anonSet(nftTypeInteger, 1, byteKeys(6, 17, 132)...), false, false), th(48, 2), errMap())},
+					nftRule{Text: fmt.Sprintf("ip6 daddr %s icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } @th,112,8 58 @th,384,8 128 @th,416,16 vmap { %s }", eip, elemText),
+						Exprs: dst(xCmp(nftCmpEq, []byte{58}), th(0, 1), icmpErr(), th(14, 1), xCmp(nftCmpEq, []byte{58}), th(48, 1), xCmp(nftCmpEq, []byte{128}), th(52, 2), errMap())})
+			}
+		}
+		if sv.fam == 6 {
+			// neighbour discovery for the egress IP is answered by the kernel
+			// where the address is local (kube-vip, kube-proxy IPVS)
+			x.Rules = append(x.Rules, nftRule{Text: fmt.Sprintf("ip6 daddr %s icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } fib daddr type local accept", eip),
+				Exprs: slices.Concat(dst(xCmp(nftCmpEq, []byte{58}), th(0, 1), xLookupAnon(anonSet(nftTypeICMPv6Type, 1, byteKeys(133, 134, 135, 136, 137)...), false, false)),
+					xFibDaddrLocal(), []nftExpr{xVerdict(nfAccept, "")})})
+		}
+		x.Rules = append(x.Rules, nftRule{Text: fmt.Sprintf("%s daddr %s counter name \"%s\" drop", ipKw, eip, uns),
+			Exprs: slices.Concat(daddr, []nftExpr{xObjref(uns), xVerdict(nfDrop, "")})})
+		for _, c := range []*nftChain{own, x} {
+			tbl.Chains = append(tbl.Chains, c)
+		}
+		body.f(1, "# egress %s IPv%d (announce mode Service): blocks owned by this node -> local conntrack", sv.egress, sv.fam)
+		body.f(1, "chain %s {", ownChain)
+		body.f(2, "%s", own.Rules[0].Text)
+		body.f(1, "}")
+		body.f(1, "# egress %s IPv%d (announce mode Service): steer remote blocks, keep own blocks, drop the rest", sv.egress, sv.fam)
+		body.f(1, "chain %s {", pfx)
+		for _, r := range x.Rules {
+			body.f(2, "%s", r.Text)
+		}
+		body.f(1, "}")
+		rules = append(rules, nftRule{Text: fmt.Sprintf("%s daddr %s jump %s", ipKw, eip, pfx),
+			Exprs: slices.Concat(daddr, []nftExpr{xVerdict(nftJump, pfx)})})
 	}
 	body.f(1, "# gateway: stateless steering before conntrack; blocks owned by this node")
 	body.f(1, "# are not listed and stay with local conntrack")

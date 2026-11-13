@@ -20,6 +20,8 @@ func goldenStates() map[string]State {
 		"destinations":   stateDestinations(),
 		"unavailable":    stateUnavailable(),
 		"edges":          stateEdges(),
+		"service":        stateService(),
+		"service_local":  stateServiceLocalOnly(),
 	}
 }
 

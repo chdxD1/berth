@@ -30,6 +30,12 @@ type Netlink interface {
 	// IsNotFound reports whether err means the object of a delete does not
 	// exist (any more).
 	IsNotFound(err error) bool
+	// LocalRuleLast makes sure that the "lookup local" rules of priority pref
+	// and family fam come after every rule of protocol RouteProto with the
+	// same priority: if one precedes them, a copy of the local rule is added
+	// behind them and the first one deleted (so a local rule exists at every
+	// moment). It reports whether it moved the rule.
+	LocalRuleLast(ctx context.Context, fam, pref int) (bool, error)
 }
 
 // ctFilter selects conntrack entries of one family by original source and/or
