@@ -60,8 +60,13 @@ reference to the `EgressNAT`:
 
 - `type: LoadBalancer`, no selector, `allocateLoadBalancerNodePorts: false`, the IP families of the egress
   IPs, `externalTrafficPolicy: Local` (default);
-- one declared port, TCP 9 (or another port outside the egress' port range). It is never used: packets to
-  the egress IP outside every block are dropped before kube-proxy sees them (below);
+- the label `service.kubernetes.io/service-proxy-name: berth` (overridable through
+  `announce.service.labels`): kube-proxy (all modes) and Cilium's kube-proxy replacement **ignore Services
+  with this label**, so nothing programs forwarding rules for the egress IPs. Load-balancer
+  implementations do not look at the label (checked in the MetalLB 0.16.1 and kube-vip 1.3.1 sources and in
+  the e2e runs). See [kube-proxy and CNIs](#kube-proxy-and-cnis);
+- one declared port, TCP 9 (or another port outside the egress' port range), because a Service needs one.
+  It is never used;
 - EndpointSlices maintained by the controller (`endpointslice.kubernetes.io/managed-by:
   berth-controller.egress.berth.dev`), one per family, with **one endpoint per node of
   `gatewayNodeSelector`**: address = the node's InternalIP, `nodeName` = the node, `ready`/`serving` while
@@ -86,8 +91,8 @@ egress IP is reported in the condition message and ignored).
 - every packet to the egress IP is dispatched in a raw-priority prerouting chain (before conntrack):
   a port / echo id / quoted port of an ICMP error in **another node's block** is marked, untracked and
   routed into the tunnel to that node (as in Builtin mode); a port in **one of this node's blocks** goes to
-  its own conntrack, which reverses the SNAT; **everything else is dropped** (counted), so it can neither
-  be forwarded back upstream (a loop between router and node) nor reach kube-proxy's rules for the Service;
+  its own conntrack, which reverses the SNAT; **everything else is dropped** (counted), so it cannot be
+  forwarded back upstream (a loop between router and node);
 - neighbour discovery for the egress IP is let through only where the address is local (`fib daddr type
   local`, the kube-vip case below);
 - an unsolicited connection to an own block (conntrack `new`/`invalid`, not untracked) that would be
@@ -115,7 +120,7 @@ for every implementation.
 | MetalLB 0.16 (FRR-K8s) | BGP | every node with a ready local endpoint advertises a /32, /128 with itself as next hop -> ECMP on the router | yes (e2e `svc-bgp`) |
 | kube-vip 1.3 | ARP (`svc_election`) | the per-Service leader, elected only among nodes with a serving local endpoint (kube-vip reads EndpointSlices by default and compares `nodeName`); it binds the VIP to `vip_interface` on the leader | yes (e2e `svc-kubevip`) |
 | kube-vip 1.3 | BGP (`svc_election=false`) | every node with a serving local endpoint advertises the route; the address is not bound (`bgpAttachIPToInterface` off) | yes (e2e `svc-kubevip`: a node leaving the selector lost its route) |
-| Cilium LB IPAM + L2 announcements / BGP | | not tried | no |
+| Cilium LB IPAM + L2 announcements / BGP control plane | | not tried (Cilium as CNI with MetalLB was tested) | no |
 
 Notes:
 
@@ -139,7 +144,7 @@ instead of being routed into the tunnel. Where that happens:
 | MetalLB (L2 and BGP) | no: the speaker answers ARP/NDP itself or advertises a route |
 | kube-vip ARP | yes, on the leader: the VIP is added to the interface (`vip_interface`) |
 | kube-vip BGP | no by default (`bgpAttachIPToInterface` off; it is local where that is on) |
-| kube-proxy IPVS mode | yes, on every node: all LoadBalancer IPs are bound to `kube-ipvs0` |
+| kube-proxy IPVS mode | no, because of the `service-proxy-name` label. Without it every LoadBalancer IP is bound to `kube-ipvs0` on every node; steering worked then too (e2e run `ipvs-svc-1`, before the label was introduced, see [compatibility.md](compatibility.md#announce-mode-service)) |
 | kube-proxy iptables / nftables mode | no |
 
 **Solution:** on a node that steers in Service mode the fwmark rules are installed at **priority 0, in
@@ -165,7 +170,7 @@ egress IP local and not local, and shows the negative control: with the local ru
 - moving the local rule to another priority (what Cilium does): works too, but changes the system-wide
   rule order visibly and collides with components that manage that rule.
 
-Effects of a local egress IP on the rest of the node (kube-vip leader, IPVS):
+Effects of a local egress IP on the rest of the node (kube-vip leader):
 
 - replies for the node's **own blocks** are de-NATed by conntrack in prerouting before the routing
   decision, so they reach the pod as before (`svc-kubevip` matrix);
@@ -178,12 +183,26 @@ Effects of a local egress IP on the rest of the node (kube-vip leader, IPVS):
 
 ## kube-proxy and CNIs
 
-kube-proxy programs rules for the Service (`<egress IP>:9` -> the node endpoints). They never match a
-packet of berth: return traffic is untracked by the steering chain (NAT needs conntrack) or is a reply of an
-existing connection, and everything else to the egress IP is dropped in raw prerouting, before
-kube-proxy's chains (iptables `nat`, nftables `dstnat`, IPVS `LOCAL_IN`). In IPVS mode the egress IP is a
-local address on every node; see the previous section. The health check node port of a `Local` Service is
-served by kube-proxy as usual and is not used by MetalLB or kube-vip.
+Because of the `service.kubernetes.io/service-proxy-name: berth` label, kube-proxy and Cilium's kube-proxy
+replacement leave the Service alone (e2e: no iptables, ip6tables or nftables rule of kube-proxy mentions the
+egress IPs and `kube-ipvs0` holds none of them, on kindnet with iptables, nftables and IPVS mode, Calico and
+Cilium with kube-proxy).
+
+Why the label is needed:
+
+- **Cilium with kube-proxy replacement** handles LoadBalancer IPs in its BPF program on the uplink (tc
+  ingress), before netfilter. Without the label it dropped every TCP/UDP/SCTP reply to the egress IP
+  (`cilium-dbg monitor --type drop`: `drop (Service backend not found) ... bpf_host.c:510 ...
+  [world]:9003 -> [egress IP]:22472 tcp SYN, ACK`); only ICMP passed (run `cilium-kpr-svc-1`: svc-l2 matrix
+  0 of 18 TCP/UDP/SCTP checks). With the label it works like everywhere else.
+- **kube-proxy IPVS** binds every LoadBalancer IP to `kube-ipvs0`, making the egress IP local on every
+  node. That is handled (previous section), but there is no reason to have it.
+- **kube-proxy iptables / nftables** would install DNAT rules for `<egress IP>:9`; they never matched
+  berth's traffic (steered packets are untracked, replies belong to existing connections, the rest is
+  dropped in raw prerouting before kube-proxy's chains), but they are not needed either.
+
+Without kube-proxy rules for the Service the health check node port of a `Local` Service is not served;
+MetalLB and kube-vip do not use it.
 
 ## Setup per implementation
 
@@ -266,7 +285,9 @@ is elected and announces itself with gratuitous ARP / unsolicited NA. The measur
 
 ## Supported matrix (tested)
 
-Filled in from the e2e runs, see [compatibility.md](compatibility.md#announce-mode-service).
+@@MATRIX@@
+
+Counts per group, run details and the earlier runs: [compatibility.md](compatibility.md#announce-mode-service).
 
 ## Limitations
 
@@ -293,8 +314,9 @@ trade-off:
   berth-controlled failover timing (lease 15 s, GARP/NA sent by berth) and the metrics/events around the
   election; the ability to use a node labelled `exclude-from-external-load-balancers` as the announcing
   node; one fewer object type (Service + EndpointSlices) per egress.
-- **Gained:** about 800 lines less (election, proxy neighbour handling, dummy device, raw-socket GARP/NA,
-  their tests), one code path for steering, BGP and every other network the implementations support.
+- **Gained:** less code (about 630 lines in election.go, announce_linux.go and their tests, plus proxy
+  neighbour and dummy-device handling in the dataplane, the gateway status code and the failover e2e
+  group), one code path for steering, BGP and every other network the implementations support.
 - **Recommendation:** keep both for now. Make Service mode the documented default for new installations
   that already run MetalLB or kube-vip, keep Builtin as the dependency-free fallback, and revisit removal
   once Service mode has seen production use.

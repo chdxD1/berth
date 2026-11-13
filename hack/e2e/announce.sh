@@ -153,7 +153,8 @@ svc_dataplane_ok() { # node egress -> prints problems
     nx "$n" ip -6 route show table all proto 83 | grep -q "^$ip dev berth-eip" && out+="route $ip -> berth-eip; "
     [ -n "$(nx "$n" ip neigh show proxy to "$ip")$(nx "$n" ip -6 neigh show proxy to "$ip" 2>/dev/null)" ] && out+="proxy entry for $ip; "
   done
-  nx "$n" nft list chain inet berth steer 2>/dev/null | grep -q "jump x" || out+="no Service-mode dispatch; "
+  local steer rc; steer=$(nx "$n" nft list chain inet berth steer 2>&1); rc=$?
+  echo "$steer" | grep -q "jump x" || out+="no Service-mode dispatch (nft rc=$rc: $(echo "$steer" | grep -v '^\s*$' | tail -3 | tr '\n\t' '  ' | cut -c1-200)); "
   echo "$out"
 }
 
@@ -459,6 +460,16 @@ phase_svc_l2() {
   check $g "Service: LoadBalancer, eTP Local, no node ports, dual-stack, selector-less" \
     "$(jq -c '{type:.spec.type,etp:.spec.externalTrafficPolicy,np:.spec.allocateLoadBalancerNodePorts,fam:.spec.ipFamilies,sel:.spec.selector,ingress:[.status.loadBalancer.ingress[].ip],ann:.metadata.annotations["metallb.io/loadBalancerIPs"]}' <<<"$svcj")" \
     jq -e '.spec.type=="LoadBalancer" and .spec.externalTrafficPolicy=="Local" and .spec.allocateLoadBalancerNodePorts==false and (.spec.ipFamilies|length)==2 and .spec.selector==null' <<<"$svcj"
+  check $g "Service labelled service-proxy-name=berth" "$(jq -c '.metadata.labels' <<<"$svcj")" \
+    jq -e '.metadata.labels["service.kubernetes.io/service-proxy-name"]=="berth"' <<<"$svcj"
+  # kube-proxy (any mode) programs nothing for the egress IPs: no iptables /
+  # nftables rule mentions them, IPVS does not bind them to kube-ipvs0
+  local kp="" n2 hits
+  for n2 in "$CP" "$W1" "$W2"; do
+    hits=$(nsh "$n2" "{ iptables-save 2>/dev/null; ip6tables-save 2>/dev/null; nft list table ip kube-proxy 2>/dev/null; nft list table ip6 kube-proxy 2>/dev/null; ip addr show kube-ipvs0 2>/dev/null; } | grep -c -F -e '$SEIP4' -e '$(canon "$SEIP6")' -e '$SEIP6'")
+    [ "${hits:-0}" = 0 ] || kp+="$n2:$hits "
+  done
+  check $g "kube-proxy programs nothing for the egress IPs" "${kp:-no rule or kube-ipvs0 address on any node}" test -z "$kp"
   local eps want; eps=$(kc -n "$SYS_NS" get endpointslices -l "kubernetes.io/service-name=berth-$e" -o json | jq -r '.items[].endpoints[]|"\(.nodeName)=\(.conditions.ready)"' | sort -u | xargs)
   want=$(printf '%s\n' "$W1=true" "$W2=true" | sort -u | xargs)
   check $g "EndpointSlices: the eligible nodes, ready" "$eps" test "$eps" = "$want"
@@ -467,6 +478,7 @@ phase_svc_l2() {
   wait_until 30 '[ -z "$(svc_dataplane_ok "$W1" "$e")$(svc_dataplane_ok "$W2" "$e")" ]'
   for n in "$W1" "$W2"; do
     local p; p=$(svc_dataplane_ok "$n" "$e")
+    [ -n "$p" ] && { echo "    $n agent log (last 8 lines):"; kc -n "$SYS_NS" logs "$(agent_pod "$n")" --tail=8 2>&1 | cut -c1-300 | sed 's/^/      /'; }
     check $g "$n: steering rules before the local rule, no attraction by berth" "${p:-ok} (converged within $(( $(now) - t0c ))s of the status)" test -z "$p"
   done
   local cpj; cpj=$(nx "$CP" nft list chain inet berth steer 2>/dev/null | grep -c "$SEIP4")
@@ -661,6 +673,7 @@ phase_svc_bgp() {
   wait_until 30 '[ -z "$(svc_dataplane_ok "$CP" "$e")$(svc_dataplane_ok "$W1" "$e")$(svc_dataplane_ok "$W2" "$e")" ]'
   for n in "$CP" "$W1" "$W2"; do
     local p; p=$(svc_dataplane_ok "$n" "$e")
+    [ -n "$p" ] && { echo "    $n agent log (last 8 lines):"; kc -n "$SYS_NS" logs "$(agent_pod "$n")" --tail=8 2>&1 | cut -c1-300 | sed 's/^/      /'; }
     check $g "$n: steering rules before the local rule, no attraction by berth" "${p:-ok} (converged within $(( $(now) - t0c ))s of the status)" test -z "$p"
   done
   svc_matrix $g "$e" "$WORLD2" "$WORLD2_4" "$WORLD2_6"
@@ -875,10 +888,11 @@ EOF
   kc -n kube-system rollout status ds/kube-vip-ds --timeout=300s >/dev/null || die "kube-vip not ready"
 }
 kubevip_uninstall() { kc -n kube-system delete ds kube-vip-ds --ignore-not-found --wait=true >/dev/null 2>&1; }
-# nodes on which the address is a local address
+# nodes on which kube-vip bound the address to the uplink (eth0; kube-proxy
+# IPVS binds every LoadBalancer IP to kube-ipvs0 on all nodes as well)
 local_on() { # addr
   local n out=""
-  for n in "$CP" "$W1" "$W2"; do nx "$n" ip -o addr show | grep -qw "$1" && out+="$n "; done
+  for n in "$CP" "$W1" "$W2"; do nx "$n" ip -o addr show dev eth0 | grep -qw "$1" && out+="$n "; done
   echo "${out% }"
 }
 
@@ -900,6 +914,7 @@ phase_svc_kubevip() {
   wait_until 30 '[ -z "$(svc_dataplane_ok "$W1" "$e")$(svc_dataplane_ok "$W2" "$e")" ]'
   for n in "$W1" "$W2"; do
     local p; p=$(svc_dataplane_ok "$n" "$e")
+    [ -n "$p" ] && { echo "    $n agent log (last 8 lines):"; kc -n "$SYS_NS" logs "$(agent_pod "$n")" --tail=8 2>&1 | cut -c1-300 | sed 's/^/      /'; }
     check $g "ARP: $n steering rules before the local rule" "${p:-ok} (converged within $(( $(now) - t0c ))s of the status)" test -z "$p"
   done
   svc_matrix $g "$e" "$WORLD" "$WORLD4" "$WORLD6"

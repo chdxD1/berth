@@ -50,6 +50,18 @@ const (
 	ServicePortName = "berth"
 )
 
+// ServiceProxyNameLabel (service.kubernetes.io/service-proxy-name) set on a
+// Service makes kube-proxy (iptables, nftables, IPVS) and Cilium's kube-proxy
+// replacement ignore it: no rules for the egress IPs at all (IPVS would bind
+// them to kube-ipvs0 on every node, Cilium's BPF datapath would drop the
+// return traffic as "Service backend not found"). Load-balancer
+// implementations (MetalLB, kube-vip) do not look at it. berth is the
+// "proxy" of these Services.
+const ServiceProxyNameLabel = "service.kubernetes.io/service-proxy-name"
+
+// ServiceProxyName is the value of ServiceProxyNameLabel.
+const ServiceProxyName = "berth"
+
 // RequestAnnotations are the annotations the controller sets to the egress
 // IPs (comma separated) to request exactly them from the implementations it
 // knows. spec.announce.service.annotations overrides a key.
@@ -116,7 +128,7 @@ func desiredService(e *egressv1.EgressNAT, ns string) *corev1.Service {
 	for k, v := range sa.Annotations {
 		ann[k] = v
 	}
-	lbl := map[string]string{}
+	lbl := map[string]string{ServiceProxyNameLabel: ServiceProxyName}
 	for k, v := range sa.Labels {
 		lbl[k] = v
 	}
@@ -185,6 +197,7 @@ func mergeManaged(cur, want map[string]string, record string, recordIn map[strin
 
 // svcResult is what ensureService learned for the status.
 type svcResult struct {
+	known      bool     // the Service was read: ingressIPs and steering are valid
 	service    string   // namespace/name
 	ingressIPs []string // status.loadBalancer.ingress
 	steering   []string // ready endpoint nodes (before the assigned check)
@@ -262,6 +275,7 @@ func (r *Reconciler) ensureService(ctx context.Context, e *egressv1.EgressNAT, n
 	sort.Strings(res.ingressIPs)
 	steering, err := r.ensureSlices(ctx, e, &cur, nodes, agentReady)
 	res.steering = steering
+	res.known = err == nil
 	return res, err
 }
 

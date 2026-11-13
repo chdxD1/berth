@@ -432,9 +432,16 @@ func (r *Reconciler) updateStatus(ctx context.Context, e *egressv1.EgressNAT, v4
 		}
 	}
 
-	if validErr == nil && e.Spec.EffectiveAnnounceMode() == egressv1.AnnounceService && sr != nil {
+	switch {
+	case validErr == nil && e.Spec.EffectiveAnnounceMode() == egressv1.AnnounceService && sr != nil && sr.known:
 		r.serviceStatus(e, sr)
-	} else {
+	case validErr == nil && e.Spec.EffectiveAnnounceMode() == egressv1.AnnounceService:
+		// the Service could not be read or updated this time (API error,
+		// conflict): keep the reported state instead of flapping it to
+		// unassigned, which would stop the steering
+		st.GatewayNode = ""
+		meta.RemoveStatusCondition(&st.Conditions, egressv1.ConditionGatewayElected)
+	default:
 		st.LoadBalancer = nil
 		meta.RemoveStatusCondition(&st.Conditions, egressv1.ConditionLoadBalancerAssigned)
 		st.SteeringNodes = nil

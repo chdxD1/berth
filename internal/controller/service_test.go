@@ -7,12 +7,14 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	egressv1 "github.com/chdxD1/berth/api/v1alpha1"
@@ -104,7 +106,7 @@ func TestServiceModeServiceAndEndpoints(t *testing.T) {
 			t.Fatalf("annotation %s=%q", k, svc.Annotations[k])
 		}
 	}
-	if len(svc.OwnerReferences) != 1 || svc.OwnerReferences[0].UID != "uid-web" || svc.Labels[LabelManagedBy] != managedByValue {
+	if len(svc.OwnerReferences) != 1 || svc.OwnerReferences[0].UID != "uid-web" || svc.Labels[LabelManagedBy] != managedByValue || svc.Labels[ServiceProxyNameLabel] != "berth" {
 		t.Fatalf("ownership: %+v %v", svc.OwnerReferences, svc.Labels)
 	}
 	for fam, want := range map[string]string{"ipv4": "10.0.0.1/n1/true 10.0.0.2/n2/false 10.0.0.4/n4/false 10.0.0.5/n5/false", "ipv6": "fc00::1/n1/true fc00::2/n2/false fc00::4/n4/false fc00::5/n5/false"} {
@@ -185,7 +187,7 @@ func TestServiceModeUpdatesAndSwitchBack(t *testing.T) {
 	_ = c.Update(ctx, e)
 	reconcileOK(t, r)
 	_ = c.Get(ctx, client.ObjectKey{Namespace: ns, Name: "berth-web"}, &svc)
-	if _, ok := svc.Annotations["x/y"]; ok || svc.Labels["pool"] != "" || svc.Annotations["metallb.io/ip-allocated-from-pool"] != "pool" ||
+	if _, ok := svc.Annotations["x/y"]; ok || svc.Labels["pool"] != "" || svc.Labels[ServiceProxyNameLabel] != "berth" || svc.Annotations["metallb.io/ip-allocated-from-pool"] != "pool" ||
 		svc.Annotations["metallb.io/loadBalancerIPs"] != "192.0.2.10,2001:db8::10" {
 		t.Fatalf("cleanup of managed keys: %v %v", svc.Annotations, svc.Labels)
 	}
@@ -243,5 +245,44 @@ func TestServiceNameAndPort(t *testing.T) {
 	s.PortRange = egressv1.PortRange{Min: 1, Max: 60000}
 	if ServicePort(s) != 60001 {
 		t.Fatal(ServicePort(s))
+	}
+}
+
+// An API error while updating the Service must not flap the reported
+// assignment (agents would stop steering).
+func TestServiceErrorKeepsAssignment(t *testing.T) {
+	ctx := context.Background()
+	s := runtime.NewScheme()
+	if err := AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	fail := false
+	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(&egressv1.EgressNAT{}, &corev1.Service{}).
+		WithObjects(svcEgress(), readyNode("n1", "10.0.0.1", "fc00::1", map[string]string{"gw": "true"}, true), agentPod("n1", true, "web")).
+		WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*corev1.Service); ok && fail {
+				return apierrors.NewConflict(corev1.Resource("services"), obj.GetName(), nil)
+			}
+			return cl.Update(ctx, obj, opts...)
+		}}).Build()
+	r := &Reconciler{Client: c, Recorder: record.NewFakeRecorder(50), Namespace: ns}
+	reconcileOK(t, r)
+	var svc corev1.Service
+	_ = c.Get(ctx, client.ObjectKey{Namespace: ns, Name: "berth-web"}, &svc)
+	svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "192.0.2.10"}, {IP: "2001:db8::10"}}
+	_ = c.Status().Update(ctx, &svc)
+	reconcileOK(t, r)
+	// a change that needs a Service update, which now fails
+	var e egressv1.EgressNAT
+	_ = c.Get(ctx, client.ObjectKey{Name: "web"}, &e)
+	e.Spec.Announce.Service = &egressv1.ServiceAnnounce{Labels: map[string]string{"x": "y"}}
+	_ = c.Update(ctx, &e)
+	fail = true
+	if _, err := r.Reconcile(ctx, reconcile.Request{}); err == nil {
+		t.Fatal("want the update error")
+	}
+	_ = c.Get(ctx, client.ObjectKey{Name: "web"}, &e)
+	if !e.AssignedEgressIPs()[egressv1.FamilyIPv4] || len(e.Status.SteeringNodes) != 1 {
+		t.Fatalf("status flapped: %+v", e.Status)
 	}
 }
