@@ -1,0 +1,53 @@
+# Needed with --metrics-secure only (HTTPS + bearer token authentication of the
+# scraper, docs/monitoring.md):
+#   - the agent and the controller must be allowed to review tokens and access,
+#   - the Prometheus service account must be allowed to GET /metrics.
+# Adjust the Prometheus subject below.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: srv6-nat-metrics-auth
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: srv6-nat-metrics-auth
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: srv6-nat-metrics-auth
+subjects:
+  - kind: ServiceAccount
+    name: srv6-nat-agent
+    namespace: srv6-nat-system
+  - kind: ServiceAccount
+    name: srv6-nat-controller
+    namespace: srv6-nat-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: srv6-nat-metrics-reader
+rules:
+  - nonResourceURLs: [/metrics]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: srv6-nat-metrics-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: srv6-nat-metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: prometheus-k8s          # adjust: the service account of your Prometheus
+    namespace: monitoring

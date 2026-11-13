@@ -1,0 +1,63 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: srv6-nat-controller
+  namespace: srv6-nat-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: srv6-nat-controller
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch, update]
+  - apiGroups: [egress.srv6nat.io]
+    resources: [egressnats]
+    verbs: [get, list, watch]
+  - apiGroups: [egress.srv6nat.io]
+    resources: [egressnats/status]
+    verbs: [get, patch, update]
+  - apiGroups: [egress.srv6nat.io]
+    resources: [portblocks]
+    verbs: [get, list, watch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: srv6-nat-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: srv6-nat-controller
+subjects:
+  - kind: ServiceAccount
+    name: srv6-nat-controller
+    namespace: srv6-nat-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: srv6-nat-controller
+  namespace: srv6-nat-system
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: srv6-nat-controller
+  namespace: srv6-nat-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: srv6-nat-controller
+subjects:
+  - kind: ServiceAccount
+    name: srv6-nat-controller
+    namespace: srv6-nat-system

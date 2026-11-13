@@ -1,0 +1,9 @@
+# Optional monitoring objects. Needs the prometheus-operator CRDs (so it is not
+# part of ../kustomization.yaml):  kubectl apply -k config/prometheus
+# Swap servicemonitor.yaml for podmonitor.yaml if you prefer scraping pods
+# directly; add rbac-secure-metrics.yaml when running with --metrics-secure.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - servicemonitor.yaml
+  - prometheusrule.yaml

@@ -1,0 +1,207 @@
+# Unit tests of prometheusrule.yaml: `promtool test rules` (run by hack/e2e,
+# group metrics, against the rule file extracted from the PrometheusRule).
+# The rule file must be next to this file as rules.yaml.
+rule_files:
+  - rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: range exhaustion is alerted, a half-used range is not
+    interval: 1m
+    input_series:
+      - series: 'srv6nat_egress_allocation_ratio{egress="full",family="IPv4"}'
+        values: '0.95+0x30'
+      - series: 'srv6nat_egress_allocation_ratio{egress="half",family="IPv4"}'
+        values: '0.5+0x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SRv6NatEgressRangeNearlyExhausted
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SRv6NatEgressRangeNearlyExhausted
+        exp_alerts:
+          - exp_labels: {severity: warning, egress: full, family: IPv4}
+            exp_annotations:
+              summary: "Port range of egress full (IPv4) is 95% allocated"
+              description: "Nodes will fail to claim blocks soon. Widen spec.portRange, shrink spec.blockSize or add an egress IP."
+
+  - name: utilization above the grow threshold without a further block
+    interval: 1m
+    input_series:
+      # node a: above the threshold (0.7), claim counter flat -> alert
+      - series: 'srv6nat_node_port_utilization_ratio{instance="a:9811",egress="web",family="IPv4"}'
+        values: '0.8+0x40'
+      - series: 'srv6nat_node_grow_threshold_ratio{instance="a:9811"}'
+        values: '0.7+0x40'
+      - series: 'srv6nat_block_claims_total{instance="a:9811",egress="web",family="IPv4",result="claimed"}'
+        values: '1+0x40'
+      - series: 'srv6nat_block_undrains_total{instance="a:9811",egress="web",family="IPv4"}'
+        values: '0+0x40'
+      # node b: above the threshold but a block is claimed every 3 minutes -> no alert
+      - series: 'srv6nat_node_port_utilization_ratio{instance="b:9811",egress="web",family="IPv4"}'
+        values: '0.8+0x40'
+      - series: 'srv6nat_node_grow_threshold_ratio{instance="b:9811"}'
+        values: '0.7+0x40'
+      - series: 'srv6nat_block_claims_total{instance="b:9811",egress="web",family="IPv4",result="claimed"}'
+        values: '1+1x40'
+      - series: 'srv6nat_block_undrains_total{instance="b:9811",egress="web",family="IPv4"}'
+        values: '0+0x40'
+      # node c: below the threshold, nothing claimed -> no alert
+      - series: 'srv6nat_node_port_utilization_ratio{instance="c:9811",egress="web",family="IPv4"}'
+        values: '0.5+0x40'
+      - series: 'srv6nat_node_grow_threshold_ratio{instance="c:9811"}'
+        values: '0.7+0x40'
+      - series: 'srv6nat_block_claims_total{instance="c:9811",egress="web",family="IPv4",result="claimed"}'
+        values: '1+0x40'
+      - series: 'srv6nat_block_undrains_total{instance="c:9811",egress="web",family="IPv4"}'
+        values: '0+0x40'
+      # node d: above the threshold, nothing claimed, but a draining block was revived (undrain) -> no alert
+      - series: 'srv6nat_node_port_utilization_ratio{instance="d:9811",egress="web",family="IPv4"}'
+        values: '0.8+0x40'
+      - series: 'srv6nat_node_grow_threshold_ratio{instance="d:9811"}'
+        values: '0.7+0x40'
+      - series: 'srv6nat_block_claims_total{instance="d:9811",egress="web",family="IPv4",result="claimed"}'
+        values: '1+0x40'
+      - series: 'srv6nat_block_undrains_total{instance="d:9811",egress="web",family="IPv4"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SRv6NatNodeUtilizationHighNoGrowth
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "a:9811", egress: web, family: IPv4}
+            exp_annotations:
+              summary: "a:9811: web (IPv4) is above the grow threshold but got no further block"
+              description: 'Utilization is 80%. Look at srv6nat_block_claims_total{result=~"exhausted|error|collision"}: the range may be exhausted.'
+
+  - name: selected pods without an active block
+    interval: 1m
+    input_series:
+      - series: 'srv6nat_node_selected_pods{instance="a:9811",egress="web",family="IPv4"}'
+        values: '2+0x20'
+      - series: 'srv6nat_node_blocks{instance="a:9811",egress="web",family="IPv4",state="active"}'
+        values: '0+0x20'
+      - series: 'srv6nat_node_blocks{instance="a:9811",egress="web",family="IPv4",state="draining"}'
+        values: '1+0x20'
+      - series: 'srv6nat_node_selected_pods{instance="b:9811",egress="web",family="IPv4"}'
+        values: '2+0x20'
+      - series: 'srv6nat_node_blocks{instance="b:9811",egress="web",family="IPv4",state="active"}'
+        values: '1+0x20'
+      - series: 'srv6nat_node_selected_pods{instance="c:9811",egress="web",family="IPv4"}'
+        values: '0+0x20'
+      - series: 'srv6nat_node_blocks{instance="c:9811",egress="web",family="IPv4",state="active"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SRv6NatSelectedPodsWithoutBlock
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: "a:9811", egress: web, family: IPv4}
+            exp_annotations:
+              summary: "a:9811: pods selected by web (IPv4) but no active port block"
+              description: "Their traffic follows the egress' onUnavailable policy (Drop, Hold or Allow without NAT)."
+
+  - name: gateway election
+    interval: 1m
+    input_series:
+      - series: 'srv6nat_egress_gateway_elected{egress="none"}'
+        values: '0+0x30'
+      - series: 'srv6nat_node_is_gateway{instance="a:9811",egress="none"}'
+        values: '0+0x30'
+      - series: 'srv6nat_node_is_gateway{instance="b:9811",egress="none"}'
+        values: '0+0x30'
+      - series: 'srv6nat_egress_gateway_elected{egress="ok"}'
+        values: '1+0x30'
+      - series: 'srv6nat_node_is_gateway{instance="a:9811",egress="ok"}'
+        values: '1+0x30'
+      - series: 'srv6nat_node_is_gateway{instance="b:9811",egress="ok"}'
+        values: '0+0x30'
+      - series: 'srv6nat_node_is_gateway{instance="a:9811",egress="two"}'
+        values: '1+0x30'
+      - series: 'srv6nat_node_is_gateway{instance="b:9811",egress="two"}'
+        values: '1+0x30'
+      - series: 'srv6nat_egress_gateway_elected{egress="two"}'
+        values: '1+0x30'
+      # three acquisitions every 2 minutes -> flapping
+      - series: 'srv6nat_gateway_transitions_total{instance="a:9811",egress="flap",event="acquired"}'
+        values: '0+1x30'
+      - series: 'srv6nat_gateway_transitions_total{instance="a:9811",egress="calm",event="acquired"}'
+        values: '1+0x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SRv6NatNoGatewayElected
+        exp_alerts:
+          - exp_labels: {severity: critical, egress: none}
+            exp_annotations:
+              summary: "Egress none has no gateway"
+              description: "Return traffic of the egress IPs is not steered to the owning nodes: connections break. Check gatewayNodeSelector and the node labels."
+      - eval_time: 10m
+        alertname: SRv6NatMultipleGateways
+        exp_alerts:
+          - exp_labels: {severity: critical, egress: two}
+            exp_annotations:
+              summary: "Egress two has 2 gateways"
+      - eval_time: 30m
+        alertname: SRv6NatGatewayFlapping
+        exp_alerts:
+          - exp_labels: {severity: warning, egress: flap}
+            exp_annotations:
+              summary: "The gateway of egress flap changed hands 30 times in 30 minutes"
+              description: "Every change interrupts established flows that cross the gateway. Check srv6nat_gateway_lease_renew_failures_total and the API server latency."
+
+  - name: staleness, failures and CNI
+    interval: 1m
+    input_series:
+      # sample timestamps: a:fresh (renewed every minute), b: last success at t=0
+      - series: 'srv6nat_dataplane_apply_last_success_timestamp_seconds{instance="a:9811"}'
+        values: '0+60x30'
+      - series: 'srv6nat_dataplane_apply_last_success_timestamp_seconds{instance="b:9811"}'
+        values: '0+0x30'
+      - series: 'srv6nat_dataplane_apply_errors_total{instance="b:9811"}'
+        values: '0+1x30'
+      - series: 'srv6nat_dataplane_apply_errors_total{instance="a:9811"}'
+        values: '0+0x30'
+      - series: 'srv6nat_cni_requests_total{instance="a:9811",command="ADD",result="timeout"}'
+        values: '0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'srv6nat_cni_requests_total{instance="a:9811",command="ADD",result="ok"}'
+        values: '0+5x30'
+      - series: 'srv6nat_cni_requests_total{instance="a:9811",command="ADD",result="error"}'
+        values: '0+0x30'
+      - series: 'srv6nat_hold_packets_total{instance="a:9811",egress="web",family="IPv4",result="released"}'
+        values: '0+9x30'
+      - series: 'srv6nat_hold_packets_total{instance="a:9811",egress="web",family="IPv4",result="timeout"}'
+        values: '0 0 0 4 4 4 4 4 4 4 4 4 4 4'
+      - series: 'srv6nat_guard_packets_total{instance="a:9811",egress="web",family="IPv4",action="hold"}'
+        values: '0+9x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SRv6NatDataplaneApplyStale
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: "b:9811"}
+            exp_annotations:
+              summary: "b:9811: no successful dataplane apply for 20m 0s"
+              description: "The agent applies at least every --resync-period (60s by default); it is down, stuck or failing."
+      - eval_time: 20m
+        alertname: SRv6NatDataplaneApplyFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: "b:9811"}
+            exp_annotations:
+              summary: "b:9811: the dataplane cannot be applied"
+              description: "nftables/route programming fails; new blocks, pods and gateway changes are not in effect on this node."
+      - eval_time: 8m
+        alertname: SRv6NatCNIAddTimeouts
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: "a:9811"}
+            exp_annotations:
+              summary: "a:9811: CNI ADD requests time out waiting for the dataplane"
+              description: "The agent did not apply the dataplane for a new pod within the plugin timeout."
+      - eval_time: 8m
+        alertname: SRv6NatCNIAddFailing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: SRv6NatHoldTimeouts
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "a:9811", egress: web, family: IPv4}
+            exp_annotations:
+              summary: "a:9811: held packets of web (IPv4) were dropped (timeout or queue overflow)"
+              description: "No block arrived within --hold-timeout, or more than --hold-max packets waited."
+      - eval_time: 30m
+        alertname: SRv6NatLeakGuardDropping
+        exp_alerts: []

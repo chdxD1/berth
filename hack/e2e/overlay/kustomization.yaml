@@ -1,0 +1,23 @@
+# e2e overlay: the production manifests with short timers so that block
+# growth, draining and release are observable within a test run.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../config
+patches:
+  - target:
+      kind: DaemonSet
+      name: srv6-nat-agent
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/args
+        value:
+          - agent
+          - --dataplane=linux
+          - --sid-prefix=fd5e:6e61:74::/64
+          - --sync-period=5s
+          - --resync-period=60s
+          - --drain-grace=15s
+          - --health-probe-bind-address=127.0.0.1:9810
+          - --metrics-bind-address=$(HOST_IP):9811
+          - --zap-log-level=info

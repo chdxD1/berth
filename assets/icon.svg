@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Berth logo">
+  <title>Berth</title>
+  <!-- tile -->
+  <rect width="128" height="128" rx="28" fill="#0f2437"/>
+  <!-- three nodes, each sending from its own berth -->
+  <g fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M29 100 V74" stroke="#2dd4bf"/>
+    <path d="M64 100 V74" stroke="#fbbf24"/>
+    <path d="M99 100 V74" stroke="#fb7185"/>
+  </g>
+  <circle cx="29" cy="103" r="7" fill="#2dd4bf"/>
+  <circle cx="64" cy="103" r="7" fill="#fbbf24"/>
+  <circle cx="99" cy="103" r="7" fill="#fb7185"/>
+  <!-- the quay: one egress IP, its port range cut into berths (port blocks) -->
+  <rect x="14" y="52" width="100" height="20" rx="6" fill="#1e3a52"/>
+  <rect x="18" y="56" width="22" height="12" rx="3" fill="#2dd4bf"/>
+  <rect x="42" y="56" width="10" height="12" rx="3" fill="#35546f"/>
+  <rect x="54" y="56" width="20" height="12" rx="3" fill="#fbbf24"/>
+  <rect x="76" y="56" width="10" height="12" rx="3" fill="#35546f"/>
+  <rect x="88" y="56" width="22" height="12" rx="3" fill="#fb7185"/>
+  <!-- one way out -->
+  <g fill="none" stroke="#f8fafc" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M64 48 V20"/>
+    <path d="M50 32 L64 18 L78 32"/>
+  </g>
+</svg>

@@ -1,0 +1,237 @@
+<p align="center">
+  <img src="assets/icon.svg" width="112" height="112" alt="Berth logo">
+</p>
+
+<h1 align="center">Berth</h1>
+
+<p align="center">
+  Distributed egress NAT for Kubernetes.<br>
+  One egress IP, shared by many nodes, each sending from its own berth of ports.
+</p>
+
+> **Status: experimental.** Built and tested on kind only (see [Tested](#tested)). Not production-proven.
+>
+> **Naming:** Berth is the project name. The binary, image, CRD group and metric prefix are still called
+> `srv6-nat` / `egress.srv6nat.io` / `srv6nat_`, after the repository.
+
+## The problem
+
+Workloads often have to reach the outside world from a **fixed, known source address**: a partner
+allow-lists it, a firewall rule names it, an audit log expects it. Kubernetes gives you the opposite
+by default: a pod leaves with the IP of whatever node it happens to run on.
+
+The usual fix is an **egress gateway**: send the pod's traffic to a dedicated node or pod, and NAT it
+there. That works, but the gateway becomes a stateful middlebox:
+
+- **It holds every connection.** The NAT table lives on the gateway, so when the gateway fails or the
+  traffic is moved to another one, established connections break.
+- **It is hard to scale out.** Two gateways cannot share one egress IP without sharing connection
+  state, so you get one active gateway per IP, or flow pinning.
+- **All traffic takes a detour**, in both directions, through the gateway's CPU and uplink.
+
+### How existing options handle it
+
+| | Where NAT happens | Egress IP shared by several nodes | Gateway failure | Notes |
+|---|---|---|---|---|
+| **Calico** (open source) | Pod's node, to the *node* IP (`natOutgoing`) | n/a: no fixed egress IP | n/a | Egress gateways are, to our knowledge, a Calico Enterprise / Cloud feature. |
+| **Cilium** egress gateway | Gateway node | No | [Changing the gateway node breaks existing connections][cilium-egw] | Needs BPF masquerading and kube-proxy replacement. |
+| **Coil** egress | NAT pods behind a Service | Via several NAT pods, each with its own connection state | Flows on the lost pod break | Tunnel (FoU) is set up *inside each client pod*; the CNI only sees UDP to a ClusterIP. |
+| **kube-vip** egress | Pod's node | No: the VIP must sit on the pod's node | VIP moves with the pod | In effect one egress IP per pod. |
+| **Berth** | **Pod's node** | **Yes** | **Established connections survive** | Gateway holds no connection state. |
+
+Coil was the starting point for this project: the question was whether its egress NAT could be done on
+the node instead of inside the pod, without a tunnel on the way out, and without a stateful NAT pod.
+
+## The idea
+
+Berth borrows the outbound-NAT design of Microsoft's [Ananta][ananta] load balancer (SIGCOMM 2013):
+do the NAT on the host where the workload runs, and make that safe by handing each host its own
+**range of source ports** from a central authority. Because the port alone identifies the owning host,
+the device that receives the return traffic needs no connection table at all.
+
+Applied to Kubernetes:
+
+1. **A node claims port blocks.** The source port range of an egress IP is cut into fixed-size blocks
+   (512 ports by default). When a selected pod lands on a node, that node's agent claims a block by
+   creating a `PortBlock` object with a deterministic name. The Kubernetes API server is the
+   registration authority: the create either succeeds or the block is already taken.
+2. **NAT happens locally.** The node SNATs the pod's traffic to the egress IP, using only source ports
+   (or ICMP echo ids) from its own blocks, and sends the packet straight out. No tunnel, no detour.
+3. **Return traffic is steered, not tracked.** A gateway node attracts the egress IP. For each packet it
+   looks at the destination port, finds the block's owner, and forwards the packet to that node over the
+   IPv6 underlay. It keeps no per-connection state.
+4. **The owning node reverses the NAT** with its own connection tracking and delivers to the pod.
+
+Blocks are dynamic: a node claims another block when its ports fill up, and drains and releases blocks
+it no longer needs.
+
+```mermaid
+flowchart LR
+    subgraph API["Kubernetes API · port registry"]
+        PB["PortBlock objects<br/>1024–1535 → node A<br/>1536–2047 → node B"]
+    end
+
+    subgraph A["Node A"]
+        PA["Pod"]
+        NA["SNAT to EIP<br/>ports 1024–1535"]
+    end
+
+    subgraph B["Node B"]
+        PBd["Pod"]
+        NB["SNAT to EIP<br/>ports 1536–2047"]
+    end
+
+    GW["Gateway node<br/>stateless: dst port → owner"]
+    EXT(("External<br/>service"))
+
+    PA --> NA
+    PBd --> NB
+    NA == "src EIP:1100, direct" ==> EXT
+    NB == "src EIP:1600, direct" ==> EXT
+    EXT -- "reply to EIP:1100" --> GW
+    GW -- "IPv6 encap to node A's SID" --> NA
+    NA -. "reverse NAT" .-> PA
+
+    A -. "claim block" .-> API
+    B -. "claim block" .-> API
+    API -. "watch all blocks" .-> GW
+```
+
+### Why this helps
+
+- **Gateway failover keeps connections alive.** Any node that knows the block table can steer. In the
+  tests, long-lived TCP sessions survived a gateway change with a pause of about one lease period.
+- **No connection state to synchronise.** State lives only on the node that owns the flow, and it dies
+  with that node's pods anyway.
+- **Outbound traffic takes the direct path.** Only replies pass the gateway.
+
+## Features
+
+- **IPv4 and IPv6**, with **TCP, UDP, SCTP and ICMP** (echo ids are allocated from the same blocks).
+- **Dynamic per-node port blocks**: grow under load, drain and release when idle.
+- **Several egresses per pod**, each with its own destinations; the longest matching prefix wins.
+- **Coil-style private-range fallback**: with destination `0.0.0.0/0`, `10.0.0.0/8` is still routed
+  normally, unless a more specific destination such as `10.1.0.0/24` says otherwise. The bypass list is
+  configurable per egress. See [docs/destinations.md](docs/destinations.md).
+- **Live changes**: editing destinations takes effect in under a second without touching established
+  flows or port blocks.
+- **Leak protection**: traffic without a port assignment is dropped or held, never sent with the wrong
+  source. An optional chained CNI plugin installs a pod's rules *before* its containers start.
+  See [docs/leak-protection.md](docs/leak-protection.md) and [docs/cni-chaining.md](docs/cni-chaining.md).
+- **Restart-safe**: restarting the agent, the controller, kube-proxy or the CNI does not interrupt
+  established connections.
+- **ICMP errors find their way back**, so "connection refused" and path-MTU discovery work.
+- **Prometheus metrics and alert rules** for block allocation and usage.
+  See [docs/monitoring.md](docs/monitoring.md).
+
+## Usage
+
+```yaml
+apiVersion: egress.srv6nat.io/v1alpha1
+kind: EgressNAT
+metadata:
+  name: web-egress
+spec:
+  egressIPs: ["192.0.2.200", "2001:db8::200"]   # at most one per family
+  podSelector:
+    matchLabels: {app: web}
+  gatewayNodeSelector:
+    node-role.kubernetes.io/gateway: ""
+  blockSize: 512
+  destinations: ["0.0.0.0/0", "::/0", "10.1.0.0/24"]
+  # bypassCIDRs defaults to the RFC 1918, link-local and IPv6 ULA ranges; [] disables it
+  excludedCIDRs: ["10.244.0.0/16", "10.96.0.0/16"]   # pod and service CIDRs: never NATed
+  onUnavailable: Drop                                 # Drop | Hold | Allow
+```
+
+```console
+$ kubectl get portblocks
+NAME               EGRESSNAT    FAMILY   START   END     NODE
+web-egress-v4-1024 web-egress   IPv4     1024    1535    worker-1
+web-egress-v4-1536 web-egress   IPv4     1536    2047    worker-2
+```
+
+Install (builds the image locally; there is no published image yet):
+
+```sh
+make docker-build
+kubectl apply -k config
+```
+
+## How the pieces fit
+
+| Component | Runs as | Does |
+|---|---|---|
+| **Agent** | DaemonSet, host network | Claims and releases port blocks, programs NAT and steering rules, takes part in gateway election. |
+| **Controller** | Deployment | Validates `EgressNAT` objects, garbage-collects orphaned or invalid blocks, maintains status. |
+| **CNI plugin** (optional) | Chained after the main CNI | Makes pod start wait until the agent has installed that pod's rules. |
+
+- **Gateway election.** Nodes matching `gatewayNodeSelector` compete for a Lease per `EgressNAT`. The
+  holder answers ARP and neighbour discovery for the egress IPs without owning them, and announces a
+  takeover with gratuitous ARP and unsolicited neighbour advertisements.
+- **Data path.** Rules live in one nftables table (`inet srv6nat`), updated in place. The node
+  decapsulates return traffic with an SRv6 `End.DT46` local SID.
+- **On "SRv6".** The gateway currently encapsulates with an `ip6tnl` device rather than a `seg6`
+  route, because kube-proxy's invalid-conntrack rule drops packets from the latter. On the wire this is
+  the same as SRv6 reduced encapsulation with a single SID. Details in
+  [hack/spike/NOTES.md](hack/spike/NOTES.md).
+
+## Tested
+
+End-to-end suite on three-node dual-stack kind clusters (`hack/e2e/run.sh`), covering the protocol
+matrix, dynamic allocation, destinations, leak protection, gateway failover, restarts and metrics:
+
+| CNI | Result |
+|---|---|
+| kindnet + kube-proxy | passes |
+| Calico (iptables data plane) | passes |
+| Cilium with kube-proxy | passes |
+| Cilium, kube-proxy replacement, `bpf.hostLegacyRouting=true` | passes |
+| Cilium, kube-proxy replacement, eBPF host routing (its default) | **does not work** |
+
+Exact versions, counts and required settings are in [docs/compatibility.md](docs/compatibility.md).
+
+## Limitations
+
+- **Cilium eBPF host routing and Calico eBPF mode are not supported.** Berth's NAT is netfilter-based,
+  and those data paths bypass netfilter for pod traffic.
+- **An IPv6 underlay between nodes is required**, also for IPv4-only egress IPs.
+- **One active gateway per egress**, on a shared layer-2 segment. Several gateways behind BGP ECMP
+  would fit the design but are not built.
+- **Direct breakout must be allowed**: nodes send packets with the egress IP as source, so the network
+  must not filter that (anti-spoofing, port security).
+- **Inbound fragments** other than the first carry no port and cannot be steered.
+- **Protocols without ports or ids** (GRE, ESP, …) cannot share an egress IP this way.
+- **With the CNI plugin in fail-closed mode, an agent that is down blocks pod starts** on that node.
+
+## Development
+
+```sh
+make test                                  # unit tests
+hack/e2e/run.sh                            # full suite on kind (kindnet)
+CNI=calico hack/e2e/run.sh
+CNI=cilium CILIUM_MODE=kubeproxy hack/e2e/run.sh
+```
+
+## References
+
+- **Ananta**: Patel et al., [*Ananta: Cloud Scale Load Balancing*][ananta], SIGCOMM 2013. Source of the
+  host-side SNAT with centrally allocated port ranges and a stateless return path.
+- **Coil**: [cybozu-go/coil][coil] and its [design document][coil-design]. Pod-side FoU tunnels to NAT
+  pods; the private-range fallback semantics come from here.
+- **kube-vip egress**: [documentation][kubevip-egress].
+- **Cilium egress gateway**: [documentation][cilium-egw].
+- **SRv6**: [RFC 8986][rfc8986] (network programming, `End.DT46`) and the
+  [Linux `End.DT46` patch][dt46].
+- **Port-set sharing of an address** in the IETF world: [RFC 6346][rfc6346] (A+P) and
+  [RFC 7597][rfc7597] (MAP-E).
+
+[ananta]: https://www.cs.princeton.edu/courses/archive/fall13/cos597E/papers/ananta.pdf
+[coil]: https://github.com/cybozu-go/coil
+[coil-design]: https://github.com/cybozu-go/coil/blob/main/docs/design.md
+[kubevip-egress]: https://kube-vip.io/docs/usage/egress/
+[cilium-egw]: https://docs.cilium.io/en/stable/network/egress-gateway/egress-gateway/
+[rfc8986]: https://www.rfc-editor.org/rfc/rfc8986
+[rfc6346]: https://www.rfc-editor.org/rfc/rfc6346
+[rfc7597]: https://www.rfc-editor.org/rfc/rfc7597
+[dt46]: https://lkml.iu.edu/hypermail/linux/kernel/2106.2/02516.html

@@ -1,0 +1,9 @@
+# Fast iteration image: same runtime as /Dockerfile, but with a binary built on
+# the host (hack/e2e/run.sh with PREBUILT=1).
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends nftables iproute2 conntrack ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY srv6-nat /usr/local/bin/srv6-nat
+COPY srv6-nat-cni /usr/local/bin/srv6-nat-cni
+ENTRYPOINT ["/usr/local/bin/srv6-nat"]

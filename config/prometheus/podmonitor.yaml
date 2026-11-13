@@ -1,0 +1,27 @@
+# Scrapes the agents and the controller directly from their pods
+# (prometheus-operator). Alternative to servicemonitor.yaml; the agent pods run
+# in the host network, so the targets are the nodes' addresses.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: srv6-nat
+  namespace: srv6-nat-system
+  labels:
+    app.kubernetes.io/name: srv6-nat
+spec:
+  namespaceSelector:
+    matchNames: [srv6-nat-system]
+  selector:
+    matchExpressions:
+      - {key: app.kubernetes.io/name, operator: In, values: [srv6-nat-agent, srv6-nat-controller]}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      scheme: http
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
+        - sourceLabels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+          targetLabel: component

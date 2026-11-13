@@ -1,0 +1,44 @@
+# Headless Services that give Prometheus (ServiceMonitor, or any endpoints
+# based discovery) the metrics endpoints. The agent runs in the host network:
+# its endpoint addresses are the nodes' addresses. See docs/monitoring.md.
+apiVersion: v1
+kind: Service
+metadata:
+  name: srv6-nat-agent-metrics
+  namespace: srv6-nat-system
+  labels:
+    app.kubernetes.io/name: srv6-nat-agent
+    srv6nat.io/metrics: "true"
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9811"
+    prometheus.io/path: /metrics
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: srv6-nat-agent
+  ports:
+    - name: metrics
+      port: 9811
+      targetPort: metrics
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: srv6-nat-controller-metrics
+  namespace: srv6-nat-system
+  labels:
+    app.kubernetes.io/name: srv6-nat-controller
+    srv6nat.io/metrics: "true"
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8080"
+    prometheus.io/path: /metrics
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: srv6-nat-controller
+  ports:
+    - name: metrics
+      port: 8080
+      targetPort: metrics

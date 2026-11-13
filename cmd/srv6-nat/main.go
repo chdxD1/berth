@@ -1,0 +1,276 @@
+// Command srv6-nat is the single binary of the srv6-nat project.
+//
+//	srv6-nat agent      [flags]   per-node agent (DaemonSet, hostNetwork)
+//	srv6-nat controller [flags]   central controller (Deployment)
+//	srv6-nat cleanup    [flags]   remove everything the Linux dataplane created on this host
+//	                              and the CNI chain entry + plugin binary (see docs/cni-chaining.md)
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net/netip"
+	"os"
+	"strconv"
+	"time"
+
+	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	"github.com/srv6-nat/srv6-nat/internal/agent"
+	"github.com/srv6-nat/srv6-nat/internal/cni/wire"
+	"github.com/srv6-nat/srv6-nat/internal/cnichain"
+	"github.com/srv6-nat/srv6-nat/internal/controller"
+	"github.com/srv6-nat/srv6-nat/internal/dataplane"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	var err error
+	switch os.Args[1] {
+	case "agent":
+		err = runAgent(os.Args[2:])
+	case "controller":
+		err = runController(os.Args[2:])
+	case "cleanup":
+		err = runCleanup(os.Args[2:])
+	case "-h", "--help", "help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", os.Args[1])
+		usage()
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: srv6-nat <agent|controller|cleanup> [flags]")
+	os.Exit(2)
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func runAgent(args []string) error {
+	cfg := agent.DefaultConfig()
+	fs := flag.NewFlagSet("agent", flag.ExitOnError)
+	var sidPrefix, dpKind, metricsAddr, probeAddr, markMask string
+	var metricsSecure bool
+	var chainMode, confDir, binDir, pluginSrc, socket, entrySocket, regDir, failPolicy string
+	var pluginTimeout, holdTimeout time.Duration
+	var holdQueue uint
+	var holdMax int
+	fs.StringVar(&cfg.NodeName, "node-name", os.Getenv("NODE_NAME"), "name of this node (env NODE_NAME)")
+	fs.StringVar(&cfg.Namespace, "namespace", envOr("POD_NAMESPACE", "srv6-nat-system"), "namespace for gateway leases (env POD_NAMESPACE)")
+	fs.StringVar(&sidPrefix, "sid-prefix", cfg.SIDPrefix.String(), "SRv6 SID prefix; SID = prefix bits + low 64 bits of the node IPv6 InternalIP")
+	fs.StringVar(&dpKind, "dataplane", "fake", "dataplane implementation: fake|linux")
+	fs.StringVar(&markMask, "fwmark-mask", fmt.Sprintf("%#x", dataplane.DefaultMarkMask),
+		"contiguous fwmark mask reserved for gateway steering (must not overlap marks used by kube-proxy/CNI)")
+	fs.DurationVar(&cfg.SyncPeriod, "sync-period", cfg.SyncPeriod, "periodic sync interval")
+	fs.DurationVar(&cfg.ResyncPeriod, "resync-period", cfg.ResyncPeriod, "force a dataplane Apply at least this often")
+	fs.Float64Var(&cfg.GrowThreshold, "grow-threshold", cfg.GrowThreshold, "claim another block when usage/capacity of active blocks reaches this")
+	fs.Float64Var(&cfg.ShrinkThreshold, "shrink-threshold", cfg.ShrinkThreshold, "drain a block when the others would stay below this utilization")
+	fs.DurationVar(&cfg.DrainGrace, "drain-grace", cfg.DrainGrace, "minimum time a block drains before it is released")
+	fs.IntVar(&cfg.MaxClaimTries, "max-claim-attempts", cfg.MaxClaimTries, "Create attempts per claim step")
+	fs.StringVar(&metricsAddr, "metrics-bind-address", "127.0.0.1:9811", "metrics endpoint (0 disables). Prometheus must reach it: bind the node's InternalIP, e.g. $(HOST_IP):9811 (see docs/monitoring.md)")
+	fs.BoolVar(&metricsSecure, "metrics-secure", false, "serve metrics over HTTPS (self-signed certificate) and require a bearer token that is authorized to GET /metrics (TokenReview + SubjectAccessReview)")
+	fs.StringVar(&probeAddr, "health-probe-bind-address", ":9810", "health/readiness probe endpoint")
+	fs.StringVar(&chainMode, "cni-chain", cnichain.ModeOff, "CNI chain plugin installation: off | native (copy the plugin binary only; the CNI's own configuration lists it) | auto (binary + append the plugin to the active conflist and re-assert it)")
+	fs.StringVar(&confDir, "cni-conf-dir", "/host/etc/cni/net.d", "host CNI configuration directory as mounted into the agent")
+	fs.StringVar(&binDir, "cni-bin-dir", "/host/opt/cni/bin", "host CNI binary directory as mounted into the agent")
+	fs.StringVar(&pluginSrc, "cni-plugin-binary", "/usr/local/bin/srv6-nat-cni", "the plugin binary to install")
+	fs.StringVar(&socket, "cni-socket", wire.DefaultSocket, "unix socket the CNI plugin talks to (empty disables)")
+	fs.StringVar(&entrySocket, "cni-entry-socket", wire.DefaultSocket, "socket path as seen by the plugin on the host (written into the conflist entry in auto mode)")
+	fs.StringVar(&regDir, "cni-state-dir", "/run/srv6-nat/registrations", "where CNI registrations are persisted (survive agent restarts)")
+	fs.StringVar(&failPolicy, "cni-failure-policy", "Fail", "failurePolicy written into the conflist entry (auto mode): Fail | Ignore")
+	fs.DurationVar(&pluginTimeout, "cni-timeout", 10*time.Second, "timeout written into the conflist entry (auto mode)")
+	fs.UintVar(&holdQueue, "hold-queue-num", uint(dataplane.DefaultHoldQueue), "nfqueue number for onUnavailable: Hold (0 disables the listener: held packets are dropped)")
+	fs.DurationVar(&holdTimeout, "hold-timeout", 2*time.Second, "held packets not released within this time are dropped")
+	fs.IntVar(&holdMax, "hold-max", 1024, "maximum number of held packets (kernel queue length and agent bound); more are dropped")
+	zo := zap.Options{Development: false}
+	zo.BindFlags(fs)
+	_ = fs.Parse(args)
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zo)))
+	switch chainMode {
+	case cnichain.ModeOff, cnichain.ModeNative, cnichain.ModeAuto:
+	default:
+		return fmt.Errorf("invalid --cni-chain %q (off|native|auto)", chainMode)
+	}
+	if failPolicy != "Fail" && failPolicy != "Ignore" {
+		return fmt.Errorf("invalid --cni-failure-policy %q (Fail|Ignore)", failPolicy)
+	}
+	if holdQueue > 65535 {
+		return fmt.Errorf("invalid --hold-queue-num %d", holdQueue)
+	}
+
+	if cfg.NodeName == "" {
+		return fmt.Errorf("--node-name or NODE_NAME is required")
+	}
+	p, err := netip.ParsePrefix(sidPrefix)
+	if err != nil || !p.Addr().Is6() || p.Bits() > 64 {
+		return fmt.Errorf("invalid --sid-prefix %q: need an IPv6 prefix of at most /64", sidPrefix)
+	}
+	cfg.SIDPrefix = p
+	dp, err := newDataplane(dpKind, markMask, uint16(holdQueue))
+	if err != nil {
+		return err
+	}
+	opts := agent.Options{CNISocket: socket, RegistryDir: regDir, HoldQueue: uint16(holdQueue), HoldTimeout: holdTimeout, HoldMax: holdMax}
+	if dpKind != "linux" {
+		opts.HoldQueue = 0
+	}
+	if chainMode != cnichain.ModeOff {
+		opts.Chain = &cnichain.Installer{Mode: chainMode, ConfDir: confDir, BinDir: binDir, PluginSrc: pluginSrc,
+			Entry: map[string]any{"type": cnichain.PluginType, "socket": entrySocket, "timeout": pluginTimeout.String(), "failurePolicy": failPolicy}}
+	}
+
+	scheme := runtime.NewScheme()
+	if err := agent.AddToScheme(scheme); err != nil {
+		return err
+	}
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                metricsOptions(metricsAddr, metricsSecure),
+		HealthProbeBindAddress: probeAddr,
+		Cache:                  agent.CacheOptions(cfg),
+		// Do not block shutdown on slow reconciles; nothing destructive happens on exit.
+		GracefulShutdownTimeout: durPtr(10 * time.Second),
+	})
+	if err != nil {
+		return err
+	}
+	if err := agent.Setup(mgr, cfg, dp, opts); err != nil {
+		return err
+	}
+	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		return err
+	}
+	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+		return err
+	}
+	ctrl.Log.Info("starting agent", "node", cfg.NodeName, "dataplane", dpKind, "sidPrefix", p.String(), "cniChain", chainMode, "cniSocket", socket, "holdQueue", opts.HoldQueue)
+	return mgr.Start(ctrl.SetupSignalHandler())
+}
+
+func runController(args []string) error {
+	fs := flag.NewFlagSet("controller", flag.ExitOnError)
+	var metricsAddr, probeAddr string
+	var leaderElect, metricsSecure bool
+	ns := envOr("POD_NAMESPACE", "srv6-nat-system")
+	fs.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "metrics endpoint (0 disables)")
+	fs.BoolVar(&metricsSecure, "metrics-secure", false, "serve metrics over HTTPS (self-signed certificate) and require a bearer token that is authorized to GET /metrics (TokenReview + SubjectAccessReview)")
+	fs.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "health/readiness probe endpoint")
+	fs.BoolVar(&leaderElect, "leader-elect", false, "enable leader election (for replicas > 1)")
+	fs.StringVar(&ns, "namespace", ns, "namespace for the controller's leader election lease (env POD_NAMESPACE)")
+	zo := zap.Options{Development: false}
+	zo.BindFlags(fs)
+	_ = fs.Parse(args)
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zo)))
+
+	scheme := runtime.NewScheme()
+	if err := controller.AddToScheme(scheme); err != nil {
+		return err
+	}
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+		Scheme:                     scheme,
+		Metrics:                    metricsOptions(metricsAddr, metricsSecure),
+		HealthProbeBindAddress:     probeAddr,
+		LeaderElection:             leaderElect,
+		LeaderElectionID:           "srv6-nat-controller",
+		LeaderElectionNamespace:    ns,
+		LeaderElectionResourceLock: "leases",
+	})
+	if err != nil {
+		return err
+	}
+	if err := controller.Setup(mgr); err != nil {
+		return err
+	}
+	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		return err
+	}
+	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+		return err
+	}
+	ctrl.Log.Info("starting controller")
+	return mgr.Start(ctrl.SetupSignalHandler())
+}
+
+// metricsOptions: plain HTTP on addr, or with secure HTTPS plus authentication
+// and authorization of the scraper by the API server.
+func metricsOptions(addr string, secure bool) metricsserver.Options {
+	o := metricsserver.Options{BindAddress: addr}
+	if secure {
+		o.SecureServing = true
+		o.FilterProvider = filters.WithAuthenticationAndAuthorization
+	}
+	return o
+}
+
+func durPtr(d time.Duration) *time.Duration { return &d }
+
+func newDataplane(kind, markMask string, holdQueue uint16) (dataplane.Dataplane, error) {
+	if kind != "linux" {
+		return dataplane.New(kind)
+	}
+	opt := dataplane.DefaultOptions()
+	opt.HoldQueue = holdQueue
+	m, err := strconv.ParseUint(markMask, 0, 32)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --fwmark-mask %q: %w", markMask, err)
+	}
+	opt.MarkMask = uint32(m)
+	return dataplane.NewLinuxWithOptions(opt)
+}
+
+// runCleanup removes the Linux dataplane state (nft table, routes, rules and
+// proxy entries with the agent's protocol, srv6nat-* devices) from this host,
+// and the CNI chain entry and plugin binary. It is deliberately not run on
+// agent shutdown: a restarting agent must not interrupt traffic or let pods
+// start ungated.
+func runCleanup(args []string) error {
+	fs := flag.NewFlagSet("cleanup", flag.ExitOnError)
+	var doDP, doCNI bool
+	var confDir, binDir string
+	fs.BoolVar(&doDP, "dataplane", true, "remove the dataplane (nft table, routes, rules, devices)")
+	fs.BoolVar(&doCNI, "cni", true, "remove the srv6-nat entry from every conflist in --cni-conf-dir and the plugin from --cni-bin-dir")
+	fs.StringVar(&confDir, "cni-conf-dir", "/etc/cni/net.d", "CNI configuration directory (as seen by this process)")
+	fs.StringVar(&binDir, "cni-bin-dir", "/opt/cni/bin", "CNI binary directory (as seen by this process)")
+	zo := zap.Options{Development: false}
+	zo.BindFlags(fs)
+	_ = fs.Parse(args)
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zo)))
+	if doCNI {
+		if err := cnichain.Cleanup(confDir, binDir, os.Stdout); err != nil {
+			return fmt.Errorf("CNI chain cleanup: %w", err)
+		}
+	}
+	if !doDP {
+		return nil
+	}
+	dp, err := dataplane.NewLinux()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := dp.Cleanup(ctx); err != nil {
+		return err
+	}
+	fmt.Println("srv6-nat dataplane removed (sysctls left as set)")
+	return nil
+}

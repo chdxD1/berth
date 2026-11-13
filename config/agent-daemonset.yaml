@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: srv6-nat-agent
+  namespace: srv6-nat-system
+  labels:
+    app.kubernetes.io/name: srv6-nat-agent
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: srv6-nat-agent
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: srv6-nat-agent
+      annotations:
+        # Prometheus (annotation based discovery); see docs/monitoring.md
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9811"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: srv6-nat-agent
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # hostNetwork pods never go through CNI, so the agent can always start,
+      # even while the srv6-nat CNI plugin (failurePolicy Fail) blocks other
+      # pods on the node because the agent is down.
+      priorityClassName: system-node-critical
+      # Runs on every node (control-plane included). Label a node with
+      # srv6nat.io/agent-disabled=true to take the agent off it; the dataplane
+      # it programmed stays in place until `srv6-nat cleanup` is run there.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: srv6nat.io/agent-disabled
+                    operator: DoesNotExist
+      tolerations:
+        - operator: Exists
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: agent
+          image: srv6-nat:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - agent
+            - --dataplane=linux
+            - --sid-prefix=fd5e:6e61:74::/64
+            - --sync-period=10s
+            - --health-probe-bind-address=127.0.0.1:9810
+            # Prometheus has to reach the metrics from outside the node: plain
+            # HTTP on the node's own address only (not on all interfaces), see
+            # docs/monitoring.md. IPv6-primary nodes: [$(HOST_IP)]:9811.
+            # --metrics-secure serves HTTPS with token authentication instead.
+            - --metrics-bind-address=$(HOST_IP):9811
+            # CNI chain plugin (docs/cni-chaining.md): off (default) | native | auto
+            - --cni-chain=off
+          env:
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          securityContext:
+            privileged: true
+          volumeMounts:
+            # CNI plugin socket + persisted registrations (tmpfs on the host)
+            - name: run-srv6-nat
+              mountPath: /run/srv6-nat
+            - name: cni-conf
+              mountPath: /host/etc/cni/net.d
+            - name: cni-bin
+              mountPath: /host/opt/cni/bin
+          ports:
+            - name: probes
+              containerPort: 9810
+            - name: metrics
+              containerPort: 9811
+          livenessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /healthz
+              port: 9810
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              host: 127.0.0.1
+              path: /readyz
+              port: 9810
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+      volumes:
+        - name: run-srv6-nat
+          hostPath:
+            path: /run/srv6-nat
+            type: DirectoryOrCreate
+        - name: cni-conf
+          hostPath:
+            path: /etc/cni/net.d
+            type: DirectoryOrCreate
+        - name: cni-bin
+          hostPath:
+            path: /opt/cni/bin
+            type: DirectoryOrCreate

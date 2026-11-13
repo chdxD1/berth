@@ -1,0 +1,813 @@
+package dataplane
+
+// Pure rendering: State (+ a few host facts) -> desired kernel objects
+// (nftables ruleset text, links, routes, rules, proxy neighbour entries,
+// sysctls). Nothing in this file touches the system.
+//
+// The verified kernel recipe behind every object is documented in
+// hack/spike/NOTES.md.
+
+import (
+	"cmp"
+	"fmt"
+	"hash/fnv"
+	"math/bits"
+	"net/netip"
+	"slices"
+	"sort"
+	"strings"
+)
+
+// Names, numbers and ranges owned by the Linux dataplane. Everything the agent
+// creates is identifiable by one of these, which is how stale objects are
+// found (and how Cleanup finds everything) without touching foreign state.
+const (
+	// NFTFamily / NFTTable name the single nftables table the agent owns. It is
+	// replaced atomically on every change.
+	NFTFamily = "inet"
+	NFTTable  = "srv6nat"
+
+	// RouteProto is the rtnetlink protocol number stamped on every route, rule
+	// and proxy neighbour entry the agent creates ("S"). Objects with any other
+	// protocol are never touched.
+	RouteProto = 83
+
+	// LinkPrefix prefixes every network device the agent creates.
+	LinkPrefix = "srv6nat-"
+	// VRFDev is the VRF used by End.DT46 decapsulation on source nodes.
+	VRFDev = "srv6nat-vrf"
+	// VRFTable is the routing table bound to VRFDev. net.vrf.strict_mode=1 is
+	// required, so no other VRF on the node may use this table.
+	VRFTable = 4600
+	// EIPDev is the dummy device the gateway routes egress IPs to (needed for
+	// proxy ARP; also sinks unsteered packets).
+	EIPDev = "srv6nat-eip"
+	// TunnelDev is the collect_md ip6tnl device the gateway encapsulates with.
+	TunnelDev = "srv6nat-tnl"
+	// TunnelHopLimit is the outer hop limit (a collect_md key with ttl 0 would
+	// produce hop limit 0).
+	TunnelHopLimit = 64
+	// TunnelOverhead is the IPv6 outer header (no SRH, no encap-limit option).
+	TunnelOverhead = 40
+
+	// VRFRulePref is the priority of "iif srv6nat-vrf lookup main" on source
+	// nodes; it must sort before the l3mdev rule (1000).
+	VRFRulePref = 900
+	// GatewayRulePref is the priority of the gateway's fwmark rules.
+	GatewayRulePref = 100
+
+	// DefaultMarkMask is the default fwmark mask reserved for gateway steering.
+	// Only bits inside the mask are ever set or matched, so marks of other
+	// components are preserved. The default stays clear of kube-proxy
+	// (0x4000 masquerade, 0x8000 drop), Cilium (0x0F00 magic marks and upper
+	// 16 identity bits) and Calico (0xffff0000 by default). A contiguous mask
+	// with n bits supports 2^n-1 remote nodes per gateway (255 by default).
+	DefaultMarkMask uint32 = 0x000000ff
+	// GatewayTableBase: the remote node in mark slot s (1..capacity) uses
+	// routing table GatewayTableBase+s, i.e. 21249..21503 with the default mask.
+	GatewayTableBase = 21248
+)
+
+// DefaultHoldQueue is the default nfqueue number held packets (policy Hold)
+// are queued to.
+const DefaultHoldQueue uint16 = 4600
+
+// Options tunes the Linux dataplane.
+type Options struct {
+	// MarkMask is the fwmark mask reserved for steering (contiguous, non-zero).
+	MarkMask uint32
+	// HoldQueue is the nfqueue number of the agent's hold listener.
+	HoldQueue uint16
+}
+
+// DefaultOptions returns the documented defaults.
+func DefaultOptions() Options { return Options{MarkMask: DefaultMarkMask, HoldQueue: DefaultHoldQueue} }
+
+func (o Options) validate() error {
+	m := o.MarkMask
+	if m == 0 {
+		return fmt.Errorf("mark mask must be non-zero")
+	}
+	shifted := m >> bits.TrailingZeros32(m)
+	if shifted&(shifted+1) != 0 {
+		return fmt.Errorf("mark mask %#x must be contiguous", m)
+	}
+	if m&0xc000 != 0 {
+		return fmt.Errorf("mark mask %#x overlaps kube-proxy marks 0x4000/0x8000", m)
+	}
+	return nil
+}
+
+func (o Options) markCapacity() int {
+	return int(o.MarkMask >> bits.TrailingZeros32(o.MarkMask))
+}
+
+func (o Options) markFor(slot int) uint32 {
+	return uint32(slot) << bits.TrailingZeros32(o.MarkMask)
+}
+
+// Facts are the few host properties rendering depends on.
+type Facts struct {
+	// Links are the host's network devices (ours included).
+	Links []LinkFact
+	// DefaultDev4 / DefaultDev6 are the devices of the default routes (may be empty).
+	DefaultDev4, DefaultDev6 string
+}
+
+// LinkFact describes one network device.
+type LinkFact struct {
+	Name  string
+	MTU   int
+	MAC   string
+	Up    bool
+	Kind  string // linkinfo kind ("vrf", "dummy", "ip6tnl", "" for physical/veth...)
+	Table int    // VRF table (kind vrf)
+	Addrs []netip.Prefix
+}
+
+func (f Facts) link(name string) (LinkFact, bool) {
+	for _, l := range f.Links {
+		if l.Name == name {
+			return l, true
+		}
+	}
+	return LinkFact{}, false
+}
+
+// uplinkFor returns the non-agent device with a connected prefix containing a.
+func (f Facts) uplinkFor(a netip.Addr) (LinkFact, bool) {
+	best, bestBits := LinkFact{}, -1
+	for _, l := range f.Links {
+		if strings.HasPrefix(l.Name, LinkPrefix) || l.Name == "lo" {
+			continue
+		}
+		for _, p := range l.Addrs {
+			if p.Addr().Is4() == a.Is4() && p.Bits() < p.Addr().BitLen() && p.Masked().Contains(a) && p.Bits() > bestBits {
+				best, bestBits = l, p.Bits()
+			}
+		}
+	}
+	return best, bestBits >= 0
+}
+
+// RemoteNode is a remote source node the gateway steers to.
+type RemoteNode struct {
+	Name     string
+	SID      netip.Addr
+	NodeAddr netip.Addr
+	Slot     int    // 1..capacity
+	Mark     uint32 // value inside Options.MarkMask
+	Table    int
+}
+
+// Link is a desired agent-owned device.
+type Link struct {
+	Name  string
+	Kind  string // vrf | dummy | ip6tnl
+	Table int    // vrf
+	MTU   int    // 0 = leave default
+	Addr  string // address to ensure on the device (vrf: 127.0.0.1/8)
+}
+
+// Route is a desired route (always created with proto RouteProto).
+type Route struct {
+	Family int
+	Table  int // 254 = main
+	Dst    netip.Prefix
+	Spec   []string // everything after the destination except table/proto
+}
+
+// Key identifies a route for diffing.
+func (r Route) Key() string { return fmt.Sprintf("%d/%d/%s", r.Family, r.Table, r.Dst) }
+
+// Rule is a desired policy routing rule (protocol RouteProto).
+type Rule struct {
+	Family   int
+	Pref     int
+	IIF      string
+	Mark     uint32
+	MarkMask uint32
+	Table    int
+}
+
+// Key identifies a rule for diffing.
+func (r Rule) Key() string {
+	return fmt.Sprintf("%d/%d/%s/%#x/%#x/%d", r.Family, r.Pref, r.IIF, r.Mark, r.MarkMask, r.Table)
+}
+
+// Proxy is a desired proxy ARP / proxy NDP entry (protocol RouteProto).
+type Proxy struct {
+	Addr netip.Addr
+	Dev  string
+}
+
+// Key identifies a proxy entry.
+func (p Proxy) Key() string { return p.Addr.String() + "%" + p.Dev }
+
+// Sysctl is a desired sysctl value; Path is relative to /proc/sys.
+type Sysctl struct{ Path, Value string }
+
+// Desired is the complete rendered dataplane of one node.
+type Desired struct {
+	Source  bool // source-node role (has blocks)
+	Gateway bool // gateway role for at least one egress IP
+	Remotes []RemoteNode
+	Links   []Link
+	Sysctls []Sysctl
+	Routes  []Route
+	Rules   []Rule
+	Proxies []Proxy
+	NFT     string // definition of table inet srv6nat, applied in place ("" = table must not exist)
+	// Counters are the named per-egress counters declared in NFT.
+	Counters []CounterRef
+	// Warnings are non-fatal problems (e.g. an EIP without a connected uplink).
+	Warnings []string
+}
+
+// Render computes the desired dataplane. s must be normalized.
+func Render(s State, opt Options, facts Facts) (Desired, error) {
+	if err := opt.validate(); err != nil {
+		return Desired{}, err
+	}
+	var d Desired
+	for _, e := range s.Egresses {
+		for _, f := range e.Families {
+			if len(f.ActiveBlocks) > 0 || len(f.DrainingBlocks) > 0 {
+				d.Source = true
+			}
+			if f.IsGateway {
+				d.Gateway = true
+			}
+		}
+	}
+	if d.Source && !s.LocalSID.Is6() {
+		return Desired{}, fmt.Errorf("source role needs an IPv6 LocalSID, got %v", s.LocalSID)
+	}
+	remotes, err := allocateRemotes(s, opt)
+	if err != nil {
+		return Desired{}, err
+	}
+	d.Remotes = remotes
+
+	sysctls := map[string]string{}
+	if d.Source {
+		d.Links = append(d.Links, Link{Name: VRFDev, Kind: "vrf", Table: VRFTable, Addr: "127.0.0.1/8"})
+		sysctls["net/vrf/strict_mode"] = "1"
+		sysctls["net/ipv6/conf/all/seg6_enabled"] = "1"
+		if facts.DefaultDev6 != "" {
+			sysctls["net/ipv6/conf/"+facts.DefaultDev6+"/seg6_enabled"] = "1"
+		}
+		// A VRF without an IPv4 address fails IPv4 rp_filter validation; with
+		// 127.0.0.1/8 and loose mode it passes without touching conf.all.
+		sysctls["net/ipv4/conf/"+VRFDev+"/rp_filter"] = "2"
+		d.Routes = append(d.Routes, Route{Family: 6, Table: 254, Dst: netip.PrefixFrom(s.LocalSID, 128),
+			Spec: []string{"encap", "seg6local", "action", "End.DT46", "vrftable", fmt.Sprint(VRFTable), "dev", VRFDev}})
+		for _, fam := range []int{4, 6} {
+			d.Rules = append(d.Rules, Rule{Family: fam, Pref: VRFRulePref, IIF: VRFDev, Table: 254})
+		}
+	}
+	if d.Gateway {
+		d.Links = append(d.Links, Link{Name: EIPDev, Kind: "dummy"})
+		sysctls["net/ipv4/conf/all/send_redirects"] = "0"
+		seen := map[netip.Addr]bool{}
+		for _, e := range s.Egresses {
+			for _, f := range e.Families {
+				if !f.IsGateway || seen[f.EgressIP] {
+					continue
+				}
+				seen[f.EgressIP] = true
+				fam := famOf(f.EgressIP)
+				d.Routes = append(d.Routes, Route{Family: fam, Table: 254, Dst: netip.PrefixFrom(f.EgressIP, f.EgressIP.BitLen()),
+					Spec: []string{"dev", EIPDev}})
+				up, ok := facts.uplinkFor(f.EgressIP)
+				if !ok {
+					d.Warnings = append(d.Warnings, fmt.Sprintf("no device has a connected prefix containing %s; not answering ARP/NDP for it", f.EgressIP))
+					continue
+				}
+				d.Proxies = append(d.Proxies, Proxy{Addr: f.EgressIP, Dev: up.Name})
+				if fam == 4 {
+					sysctls["net/ipv4/neigh/"+up.Name+"/proxy_delay"] = "0"
+					sysctls["net/ipv4/conf/"+up.Name+"/send_redirects"] = "0"
+				} else {
+					sysctls["net/ipv6/conf/"+up.Name+"/proxy_ndp"] = "1"
+					sysctls["net/ipv6/neigh/"+up.Name+"/proxy_delay"] = "0"
+				}
+			}
+		}
+		if len(remotes) > 0 {
+			mtu := 0
+			if facts.DefaultDev6 != "" {
+				if l, ok := facts.link(facts.DefaultDev6); ok && l.MTU > TunnelOverhead {
+					mtu = l.MTU - TunnelOverhead
+				}
+			}
+			if mtu == 0 && len(remotes) > 0 {
+				if l, ok := facts.uplinkFor(remotes[0].NodeAddr); ok && l.MTU > TunnelOverhead {
+					mtu = l.MTU - TunnelOverhead
+				}
+			}
+			d.Links = append(d.Links, Link{Name: TunnelDev, Kind: "ip6tnl", MTU: mtu})
+			for _, r := range remotes {
+				d.Routes = append(d.Routes, Route{Family: 6, Table: 254, Dst: netip.PrefixFrom(r.SID, 128),
+					Spec: []string{"via", r.NodeAddr.String()}})
+				enc := []string{"encap", "ip6", "dst", r.SID.String(), "hoplimit", fmt.Sprint(TunnelHopLimit), "dev", TunnelDev}
+				d.Routes = append(d.Routes,
+					Route{Family: 4, Table: r.Table, Dst: netip.MustParsePrefix("0.0.0.0/0"), Spec: enc},
+					Route{Family: 6, Table: r.Table, Dst: netip.MustParsePrefix("::/0"), Spec: enc})
+				for _, fam := range []int{4, 6} {
+					d.Rules = append(d.Rules, Rule{Family: fam, Pref: GatewayRulePref, Mark: r.Mark, MarkMask: opt.MarkMask, Table: r.Table})
+				}
+			}
+		}
+	}
+	for k, v := range sysctls {
+		d.Sysctls = append(d.Sysctls, Sysctl{Path: k, Value: v})
+	}
+	slices.SortFunc(d.Sysctls, func(a, b Sysctl) int { return cmp.Compare(a.Path, b.Path) })
+	d.NFT, d.Counters = renderNFT(s, remotes, opt)
+	return d, nil
+}
+
+func famOf(a netip.Addr) int {
+	if a.Is4() {
+		return 4
+	}
+	return 6
+}
+
+// allocateRemotes assigns every remote node a mark slot. The slot is derived
+// from a hash of the node name with linear probing over nodes in name order,
+// so it is deterministic for a given set and stable for a node unless it
+// collides with another one.
+func allocateRemotes(s State, opt Options) ([]RemoteNode, error) {
+	byName := map[string]RemoteNode{}
+	for _, e := range s.Egresses {
+		for _, f := range e.Families {
+			if !f.IsGateway {
+				continue
+			}
+			for _, rb := range f.RemoteBlocks {
+				if rb.NodeName == s.NodeName || !rb.NodeSID.Is6() || !rb.NodeAddr.Is6() {
+					continue
+				}
+				if _, ok := byName[rb.NodeName]; !ok {
+					byName[rb.NodeName] = RemoteNode{Name: rb.NodeName, SID: rb.NodeSID, NodeAddr: rb.NodeAddr}
+				}
+			}
+		}
+	}
+	names := make([]string, 0, len(byName))
+	for n := range byName {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	capacity := opt.markCapacity()
+	if len(names) > capacity {
+		return nil, fmt.Errorf("%d remote nodes exceed the %d mark slots of mask %#x", len(names), capacity, opt.MarkMask)
+	}
+	used := make([]bool, capacity)
+	out := make([]RemoteNode, 0, len(names))
+	for _, n := range names {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(n))
+		i := int(h.Sum32() % uint32(capacity))
+		for used[i] {
+			i = (i + 1) % capacity
+		}
+		used[i] = true
+		r := byName[n]
+		r.Slot = i + 1
+		r.Mark = opt.markFor(r.Slot)
+		r.Table = GatewayTableBase + r.Slot
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// mergePrefixes drops prefixes contained in others (nft interval sets reject
+// overlapping elements).
+func mergePrefixes(in []netip.Prefix) []netip.Prefix {
+	ps := slices.Clone(in)
+	for i := range ps {
+		ps[i] = ps[i].Masked()
+	}
+	slices.SortFunc(ps, func(a, b netip.Prefix) int {
+		if c := cmp.Compare(a.Bits(), b.Bits()); c != 0 {
+			return c
+		}
+		return a.Addr().Compare(b.Addr())
+	})
+	var out []netip.Prefix
+	for _, p := range ps {
+		covered := false
+		for _, o := range out {
+			if o.Bits() <= p.Bits() && o.Contains(p.Addr()) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, p)
+		}
+	}
+	slices.SortFunc(out, cmpPrefix)
+	return out
+}
+
+func prefixElem(p netip.Prefix) string {
+	if p.Bits() == p.Addr().BitLen() {
+		return p.Addr().String()
+	}
+	return p.String()
+}
+
+func rangeElem(r PortRange) string {
+	if r.Start == r.End {
+		return fmt.Sprint(r.Start)
+	}
+	return fmt.Sprintf("%d-%d", r.Start, r.End)
+}
+
+func joinMap[T any](items []T, f func(T) string) string {
+	parts := make([]string, len(items))
+	for i, it := range items {
+		parts[i] = f(it)
+	}
+	return strings.Join(parts, ", ")
+}
+
+type nftWriter struct{ b strings.Builder }
+
+func (w *nftWriter) f(indent int, format string, args ...any) {
+	w.b.WriteString(strings.Repeat("\t", indent))
+	fmt.Fprintf(&w.b, format, args...)
+	w.b.WriteByte('\n')
+}
+
+// CounterRef maps a named nft counter of the table to what it counts.
+type CounterRef struct {
+	Name   string
+	Egress string
+	Family int
+	Kind   string // CounterDrop | CounterHold
+}
+
+// Counter kinds.
+const (
+	// CounterDrop counts packets the guard dropped for an egress: new flows to
+	// its destinations while it has no active block (policy Drop), and
+	// packets that can never be SNATed (ct state invalid/untracked, protocols
+	// other than tcp/udp/sctp/icmp) for Drop and Hold egresses.
+	CounterDrop = "drop"
+	// CounterHold counts packets queued to the agent (policy Hold).
+	CounterHold = "hold"
+)
+
+// CounterName is the nft name of the per-egress counter of a kind.
+func CounterName(kind string, fam int, egress string) string { return counterName(kind, fam, egress) }
+
+// counterName is the nft name of a per-egress counter. Counters are named
+// after the egress (not its index), so adding or removing other egresses
+// leaves them alone and the in-place update keeps their values.
+func counterName(kind string, fam int, egress string) string {
+	n := fmt.Sprintf("%s_v%d_%s", kind, fam, egress)
+	if len(n) > 200 { // NFT_OBJ_MAXNAMELEN is 256; egress names may be 253 long
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(egress))
+		n = fmt.Sprintf("%s_v%d_%s_%x", kind, fam, egress[:150], h.Sum64())
+	}
+	return n
+}
+
+func l4protos(fam int) string {
+	if fam == 6 {
+		return "{ tcp, udp, sctp, icmpv6 }"
+	}
+	return "{ tcp, udp, sctp, icmp }"
+}
+
+// renderNFT renders the definition of the agent's table (one
+// "table inet srv6nat { ... }" block). The Linux dataplane applies it in place
+// (see nftUpdateScript): the base chains below exist whenever the table does,
+// so an update never unregisters a netfilter hook (which would make the kernel
+// drop every packet held in an nfqueue). It returns "" when no table is
+// needed, plus the counters the table declares.
+func renderNFT(s State, remotes []RemoteNode, opt Options) (string, []CounterRef) {
+	type steer struct {
+		egress string
+		fam    int
+		eip    netip.Addr
+		blocks []RemoteBlock
+	}
+	var body nftWriter
+	var post []string    // rules of the postrouting chain
+	var guard []string   // rules of the guard chain
+	var chains nftWriter // per egress/family SNAT and guard chains
+	var steers []steer   // per (egress, family) with remote blocks
+	var counters []CounterRef
+	source, gateway, pods := false, false, false
+	for i, e := range s.Egresses {
+		for _, f := range e.Families {
+			if len(f.ActiveBlocks) > 0 || len(f.DrainingBlocks) > 0 {
+				source = true
+			}
+			if len(f.LocalPodIPs) > 0 {
+				pods = true
+			}
+			for _, k := range []string{CounterDrop, CounterHold} {
+				counters = append(counters, CounterRef{Name: counterName(k, f.Family, e.Name), Egress: e.Name, Family: f.Family, Kind: k})
+			}
+			if f.IsGateway {
+				gateway = true
+				var rbs []RemoteBlock
+				for _, rb := range f.RemoteBlocks {
+					if rb.NodeName != s.NodeName {
+						rbs = append(rbs, rb)
+					}
+				}
+				if len(rbs) > 0 {
+					steers = append(steers, steer{e.Name, f.Family, f.EgressIP, rbs})
+				}
+			}
+			ipKw, icmpProto := "ip", "icmp"
+			if f.Family == 6 {
+				ipKw, icmpProto = "ip6", "icmpv6"
+			}
+			protos := "meta l4proto " + l4protos(f.Family)
+			if len(f.LocalPodIPs) > 0 && (f.OnUnavailable == UnavailableDrop || f.OnUnavailable == UnavailableHold) {
+				// Guard chain of this egress/family (forward hook, before any
+				// NAT): what can never be SNATed is dropped, and while there
+				// is no active block new flows are dropped or held.
+				drop := counterName(CounterDrop, f.Family, e.Name)
+				gpfx := fmt.Sprintf("u%d_v%d", i, f.Family)
+				chains.f(1, "# egress %s IPv%d guard (onUnavailable %s, %s)", e.Name, f.Family, f.OnUnavailable,
+					map[bool]string{true: "active block", false: "no active block"}[len(f.ActiveBlocks) > 0])
+				chains.f(1, "chain %s {", gpfx)
+				chains.f(2, "meta l4proto != %s counter name \"%s\" drop", l4protos(f.Family), drop)
+				switch {
+				case len(f.ActiveBlocks) > 0:
+					chains.f(2, "ct state { invalid, untracked } counter name \"%s\" drop", drop)
+				case f.OnUnavailable == UnavailableHold:
+					chains.f(2, "ct state { invalid, untracked } counter name \"%s\" drop", drop)
+					chains.f(2, "ct state new counter name \"%s\" queue num %d", counterName(CounterHold, f.Family, e.Name), opt.HoldQueue)
+				default:
+					chains.f(2, "ct state { new, invalid, untracked } counter name \"%s\" drop", drop)
+				}
+				chains.f(1, "}")
+			}
+			if len(f.ActiveBlocks) == 0 || len(f.LocalPodIPs) == 0 {
+				continue
+			}
+			// SNAT chain of this egress/family: the single range, or a numgen
+			// vmap over one chain per block (the single-statement
+			// "snat to numgen map { k : addr . range }" form is broken for
+			// IPv6 in nft userspace (ENODATA), see NOTES.md unknown 2).
+			pfx := fmt.Sprintf("e%d_v%d", i, f.Family)
+			_ = icmpProto
+			eip := f.EgressIP.String()
+			if f.Family == 6 {
+				eip = "[" + eip + "]"
+			}
+			if len(f.ActiveBlocks) == 1 {
+				chains.f(1, "# egress %s IPv%d: SNAT to the egress IP from the node's port block", e.Name, f.Family)
+				chains.f(1, "chain %s {", pfx)
+				chains.f(2, "%s snat %s to %s:%s", protos, ipKw, eip, rangeElem(f.ActiveBlocks[0]))
+				chains.f(1, "}")
+			} else {
+				var vm []string
+				for k, b := range f.ActiveBlocks {
+					chains.f(1, "chain %s_b%d {", pfx, k)
+					chains.f(2, "%s snat %s to %s:%s", protos, ipKw, eip, rangeElem(b))
+					chains.f(1, "}")
+					vm = append(vm, fmt.Sprintf("%d : jump %s_b%d", k, pfx, k))
+				}
+				chains.f(1, "# egress %s IPv%d: SNAT to the egress IP, spread over %d port blocks", e.Name, f.Family, len(f.ActiveBlocks))
+				chains.f(1, "chain %s {", pfx)
+				chains.f(2, "%s numgen inc mod %d vmap { %s }", protos, len(f.ActiveBlocks), strings.Join(vm, ", "))
+				chains.f(1, "}")
+			}
+		}
+	}
+	if !source && !gateway && !pods {
+		return "", nil
+	}
+	for _, c := range counters {
+		body.f(1, "counter %s {", c.Name)
+		body.f(1, "}")
+	}
+	// Destination selection: pods are grouped by the exact set of egresses
+	// selecting them; each group gets one flattened destination -> egress
+	// verdict map for SNAT and one for the guard (see FlattenDestinations /
+	// docs/destinations.md, docs/leak-protection.md).
+	for _, fam := range []int{4, 6} {
+		gi := 0
+		for _, g := range podGroups(s, fam) {
+			ranges := FlattenDestinations(fam, g.excluded, g.egs)
+			var nat, grd []DestRange
+			for _, r := range ranges {
+				if r.Action == ActNAT {
+					nat = append(nat, r)
+				}
+				if p := g.policy[r.Egress]; p == UnavailableDrop || p == UnavailableHold {
+					grd = append(grd, r)
+				}
+			}
+			if len(nat) == 0 && len(grd) == 0 {
+				continue
+			}
+			addrType, ipKw := "ipv4_addr", "ip"
+			if fam == 6 {
+				addrType, ipKw = "ipv6_addr", "ip6"
+			}
+			pfx := fmt.Sprintf("g%d_v%d", gi, fam)
+			gi++
+			elems := func(rs []DestRange, chain func(string) string) string {
+				return joinMap(rs, func(r DestRange) string {
+					k := r.Lo.String()
+					if r.Lo != r.Hi {
+						k += "-" + r.Hi.String()
+					}
+					return k + " : jump " + chain(r.Egress)
+				})
+			}
+			body.f(1, "# IPv%d pods selected by egress %s: destination -> egress (hard exclusions, bypass and longest prefix already resolved)", fam, strings.Join(g.names, "+"))
+			body.f(1, "set %s_pods {", pfx)
+			body.f(2, "type %s", addrType)
+			body.f(2, "elements = { %s }", joinMap(g.pods, netip.Addr.String))
+			body.f(1, "}")
+			if len(nat) > 0 {
+				body.f(1, "map %s_dst {", pfx)
+				body.f(2, "type %s : verdict", addrType)
+				body.f(2, "flags interval")
+				body.f(2, "elements = { %s }", elems(nat, func(e string) string { return g.chain[e] }))
+				body.f(1, "}")
+				post = append(post, fmt.Sprintf("%s saddr @%s_pods %s daddr vmap @%s_dst", ipKw, pfx, ipKw, pfx))
+			}
+			if len(grd) > 0 {
+				body.f(1, "map %s_guard {", pfx)
+				body.f(2, "type %s : verdict", addrType)
+				body.f(2, "flags interval")
+				body.f(2, "elements = { %s }", elems(grd, func(e string) string { return g.guard[e] }))
+				body.f(1, "}")
+				guard = append(guard, fmt.Sprintf("%s saddr @%s_pods %s daddr vmap @%s_guard", ipKw, pfx, ipKw, pfx))
+			}
+		}
+	}
+	body.b.WriteString(chains.b.String())
+
+	body.f(1, "# packets for this node's SID (SRv6 return traffic from the gateway), for observability")
+	body.f(1, "counter sid_rx {")
+	body.f(1, "}")
+	body.f(1, "chain sid_watch {")
+	body.f(2, "type filter hook prerouting priority raw; policy accept;")
+	if s.LocalSID.Is6() {
+		body.f(2, "ip6 daddr %s counter name \"sid_rx\"", s.LocalSID)
+	}
+	body.f(1, "}")
+	body.f(1, "# leak guard (forward, before nat): drop or hold what must not leave un-NATed")
+	body.f(1, "chain guard {")
+	body.f(2, "type filter hook forward priority filter + 10; policy accept;")
+	for _, r := range guard {
+		body.f(2, "%s", r)
+	}
+	body.f(1, "}")
+	body.f(1, "# before kube-proxy / CNI masquerade (nat postrouting, srcnat)")
+	body.f(1, "chain postrouting {")
+	body.f(2, "type nat hook postrouting priority srcnat - 10; policy accept;")
+	for _, r := range post {
+		body.f(2, "%s", r)
+	}
+	body.f(1, "}")
+
+	var rules []string
+	if len(steers) > 0 {
+		remoteByName := map[string]RemoteNode{}
+		for _, r := range remotes {
+			remoteByName[r.Name] = r
+			body.f(1, "# return traffic for node %s: mark slot %d -> table %d -> SID %s", r.Name, r.Slot, r.Table, r.SID)
+			body.f(1, "chain to_n%d {", r.Slot)
+			body.f(2, "meta mark set meta mark and %#08x or %#08x", ^opt.MarkMask, r.Mark)
+			body.f(2, "notrack")
+			body.f(2, "accept")
+			body.f(1, "}")
+		}
+		for i, st := range steers {
+			elems := joinMap(st.blocks, func(rb RemoteBlock) string {
+				return fmt.Sprintf("%s : jump to_n%d", rangeElem(rb.Range), remoteByName[rb.NodeName].Slot)
+			})
+			pfx := fmt.Sprintf("s%d_v%d", i, st.fam)
+			body.f(1, "# egress %s IPv%d: remote blocks by destination port / echo id", st.egress, st.fam)
+			body.f(1, "map %s_l4 {", pfx)
+			body.f(2, "typeof th dport : verdict")
+			body.f(2, "flags interval")
+			body.f(2, "elements = { %s }", elems)
+			body.f(1, "}")
+			body.f(1, "map %s_echo {", pfx)
+			body.f(2, "typeof icmp id : verdict")
+			body.f(2, "flags interval")
+			body.f(2, "elements = { %s }", elems)
+			body.f(1, "}")
+			eip := st.eip.String()
+			if st.fam == 4 {
+				rules = append(rules,
+					fmt.Sprintf("ip daddr %s meta l4proto { tcp, udp, sctp } th dport vmap @%s_l4", eip, pfx),
+					fmt.Sprintf("ip daddr %s icmp type echo-reply icmp id vmap @%s_echo", eip, pfx),
+					// ICMP errors quoting our packet (src = EIP:port): steer by the
+					// quoted source port / echo id. Assumes IHL=5 in the quote.
+					fmt.Sprintf("ip daddr %s icmp type { destination-unreachable, time-exceeded, parameter-problem } @th,64,8 0x45 @th,136,8 { 6, 17, 132 } @th,224,16 vmap { %s }", eip, elems),
+					fmt.Sprintf("ip daddr %s icmp type { destination-unreachable, time-exceeded, parameter-problem } @th,64,8 0x45 @th,136,8 1 @th,224,8 8 @th,256,16 vmap { %s }", eip, elems))
+			} else {
+				rules = append(rules,
+					fmt.Sprintf("ip6 daddr %s meta l4proto { tcp, udp, sctp } th dport vmap @%s_l4", eip, pfx),
+					fmt.Sprintf("ip6 daddr %s icmpv6 type echo-reply icmpv6 id vmap @%s_echo", eip, pfx),
+					// Assumes no extension headers in the quoted IPv6 header.
+					fmt.Sprintf("ip6 daddr %s icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } @th,112,8 { 6, 17, 132 } @th,384,16 vmap { %s }", eip, elems),
+					fmt.Sprintf("ip6 daddr %s icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } @th,112,8 58 @th,384,8 128 @th,416,16 vmap { %s }", eip, elems))
+			}
+		}
+	}
+	body.f(1, "# gateway: stateless steering before conntrack; blocks owned by this node")
+	body.f(1, "# are not listed and stay with local conntrack")
+	body.f(1, "chain steer {")
+	body.f(2, "type filter hook prerouting priority raw; policy accept;")
+	for _, r := range rules {
+		body.f(2, "%s", r)
+	}
+	body.f(1, "}")
+
+	var w nftWriter
+	w.f(0, "# managed by srv6-nat (node %s); updated in place, do not edit", s.NodeName)
+	w.f(0, "table %s %s {", NFTFamily, NFTTable)
+	w.b.WriteString(body.b.String())
+	w.f(0, "}")
+	return w.b.String(), counters
+}
+
+// podGroup is a set of local pods (one family) selected by exactly the same
+// set of egresses.
+type podGroup struct {
+	names    []string                     // egress names
+	pods     []netip.Addr                 // sorted
+	egs      []DestEgress                 // input of FlattenDestinations
+	excluded []netip.Prefix               // union of the hard exclusions of the egresses
+	chain    map[string]string            // egress name -> its SNAT chain
+	guard    map[string]string            // egress name -> its guard chain
+	policy   map[string]UnavailablePolicy // egress name -> onUnavailable
+}
+
+// podGroups groups the local pods of family fam by the set of egresses
+// (with an egress IP of that family) that select them. Egresses without an
+// active port block take part (inactive) but never produce a verdict.
+func podGroups(s State, fam int) []podGroup {
+	type key = string
+	sel := map[netip.Addr][]int{} // pod -> egress indices
+	for i, e := range s.Egresses {
+		for _, f := range e.Families {
+			if f.Family != fam {
+				continue
+			}
+			for _, ip := range f.LocalPodIPs {
+				if !slices.Contains(sel[ip], i) {
+					sel[ip] = append(sel[ip], i)
+				}
+			}
+		}
+	}
+	groups := map[key]*podGroup{}
+	var keys []key
+	for ip, idx := range sel {
+		slices.Sort(idx)
+		k := fmt.Sprint(idx)
+		g, ok := groups[k]
+		if !ok {
+			g = &podGroup{chain: map[string]string{}, guard: map[string]string{}, policy: map[string]UnavailablePolicy{}}
+			for _, i := range idx {
+				e := s.Egresses[i]
+				for _, f := range e.Families {
+					if f.Family != fam {
+						continue
+					}
+					g.names = append(g.names, e.Name)
+					g.egs = append(g.egs, DestEgress{Name: e.Name, Destinations: f.Destinations, Bypass: f.BypassCIDRs,
+						Active: len(f.ActiveBlocks) > 0, Policy: f.OnUnavailable})
+					g.excluded = append(g.excluded, f.ExcludedCIDRs...)
+					g.chain[e.Name] = fmt.Sprintf("e%d_v%d", i, fam)
+					g.guard[e.Name] = fmt.Sprintf("u%d_v%d", i, fam)
+					g.policy[e.Name] = f.OnUnavailable
+				}
+			}
+			g.excluded = mergePrefixes(g.excluded)
+			groups[k] = g
+			keys = append(keys, k)
+		}
+		g.pods = append(g.pods, ip)
+	}
+	slices.Sort(keys)
+	out := make([]podGroup, 0, len(keys))
+	for _, k := range keys {
+		g := groups[k]
+		slices.SortFunc(g.pods, netip.Addr.Compare)
+		out = append(out, *g)
+	}
+	return out
+}

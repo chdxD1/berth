@@ -1,0 +1,40 @@
+apiVersion: egress.srv6nat.io/v1alpha1
+kind: EgressNAT
+metadata:
+  name: web-egress
+spec:
+  egressIPs:
+    - 172.18.0.200
+    - fc00:f853:ccd:e793::200
+  namespaceSelector:
+    matchLabels:
+      srv6-nat/egress: web
+  podSelector:
+    matchLabels:
+      app: web
+  gatewayNodeSelector:
+    node-role.kubernetes.io/gateway: ""
+  portRange:
+    min: 1024
+    max: 65535
+  blockSize: 512
+  # Which destinations are NATed with this egress (default: everything) ...
+  destinations:
+    - 0.0.0.0/0
+    - ::/0
+    - 10.1.0.0/24   # explicit destination inside a bypass range: NATed (see docs/destinations.md)
+  # ... except these, which are routed normally unless a more specific
+  # destination covers them (this is the default list; [] disables it).
+  bypassCIDRs:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 169.254.0.0/16
+    - fc00::/7
+    - fe80::/10
+  # Hard exclusion: never NATed, always wins (cluster pod and service CIDRs).
+  excludedCIDRs:
+    - 10.244.0.0/16
+    - 10.96.0.0/16
+    - fd00:10:244::/56
+    - fd00:10:96::/112

@@ -1,0 +1,94 @@
+# managed by srv6-nat (node w1); updated in place, do not edit
+table inet srv6nat {
+	counter drop_v4_alpha {
+	}
+	counter hold_v4_alpha {
+	}
+	counter drop_v6_alpha {
+	}
+	counter hold_v6_alpha {
+	}
+	counter drop_v4_beta {
+	}
+	counter hold_v4_beta {
+	}
+	counter drop_v6_beta {
+	}
+	counter hold_v6_beta {
+	}
+	# IPv4 pods selected by egress alpha+beta: destination -> egress (hard exclusions, bypass and longest prefix already resolved)
+	set g0_v4_pods {
+		type ipv4_addr
+		elements = { 10.244.1.2 }
+	}
+	map g0_v4_dst {
+		type ipv4_addr : verdict
+		flags interval
+		elements = { 0.0.0.0-9.255.255.255 : jump e0_v4, 11.0.0.0-169.253.255.255 : jump e0_v4, 169.255.0.0-172.15.255.255 : jump e0_v4, 172.18.0.0-172.18.0.1 : jump e1_v4, 172.18.0.4-172.18.255.255 : jump e1_v4, 172.32.0.0-192.167.255.255 : jump e0_v4, 192.169.0.0-255.255.255.255 : jump e0_v4 }
+	}
+	# IPv4 pods selected by egress alpha: destination -> egress (hard exclusions, bypass and longest prefix already resolved)
+	set g1_v4_pods {
+		type ipv4_addr
+		elements = { 10.244.1.3 }
+	}
+	map g1_v4_dst {
+		type ipv4_addr : verdict
+		flags interval
+		elements = { 0.0.0.0-9.255.255.255 : jump e0_v4, 11.0.0.0-169.253.255.255 : jump e0_v4, 169.255.0.0-172.15.255.255 : jump e0_v4, 172.32.0.0-192.167.255.255 : jump e0_v4, 192.169.0.0-255.255.255.255 : jump e0_v4 }
+	}
+	# IPv6 pods selected by egress alpha+beta: destination -> egress (hard exclusions, bypass and longest prefix already resolved)
+	set g0_v6_pods {
+		type ipv6_addr
+		elements = { fd00:10:244:1::2 }
+	}
+	map g0_v6_dst {
+		type ipv6_addr : verdict
+		flags interval
+		elements = { ::-fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff : jump e0_v6, fc00:f853:ccd:e793::-fc00:f853:ccd:e793::1 : jump e1_v6, fc00:f853:ccd:e793::3-fc00:f853:ccd:e793:ffff:ffff:ffff:ffff : jump e1_v6, fe00::-fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff : jump e0_v6, fec0::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff : jump e0_v6 }
+	}
+	chain e0_v4_b0 {
+		meta l4proto { tcp, udp, sctp, icmp } snat ip to 172.18.200.1:1024-1087
+	}
+	chain e0_v4_b1 {
+		meta l4proto { tcp, udp, sctp, icmp } snat ip to 172.18.200.1:4096-4159
+	}
+	# egress alpha IPv4: SNAT to the egress IP, spread over 2 port blocks
+	chain e0_v4 {
+		meta l4proto { tcp, udp, sctp, icmp } numgen inc mod 2 vmap { 0 : jump e0_v4_b0, 1 : jump e0_v4_b1 }
+	}
+	# egress alpha IPv6: SNAT to the egress IP from the node's port block
+	chain e0_v6 {
+		meta l4proto { tcp, udp, sctp, icmpv6 } snat ip6 to [fc00:f853:ccd:e793::c8:1]:2048-2111
+	}
+	# egress beta IPv4: SNAT to the egress IP from the node's port block
+	chain e1_v4 {
+		meta l4proto { tcp, udp, sctp, icmp } snat ip to 172.18.201.1:5120-5183
+	}
+	# egress beta IPv6: SNAT to the egress IP from the node's port block
+	chain e1_v6 {
+		meta l4proto { tcp, udp, sctp, icmpv6 } snat ip6 to [fc00:f853:ccd:e793::c9:1]:6144-6207
+	}
+	# packets for this node's SID (SRv6 return traffic from the gateway), for observability
+	counter sid_rx {
+	}
+	chain sid_watch {
+		type filter hook prerouting priority raw; policy accept;
+		ip6 daddr fd5e:6e61:74::242:ac12:2 counter name "sid_rx"
+	}
+	# leak guard (forward, before nat): drop or hold what must not leave un-NATed
+	chain guard {
+		type filter hook forward priority filter + 10; policy accept;
+	}
+	# before kube-proxy / CNI masquerade (nat postrouting, srcnat)
+	chain postrouting {
+		type nat hook postrouting priority srcnat - 10; policy accept;
+		ip saddr @g0_v4_pods ip daddr vmap @g0_v4_dst
+		ip saddr @g1_v4_pods ip daddr vmap @g1_v4_dst
+		ip6 saddr @g0_v6_pods ip6 daddr vmap @g0_v6_dst
+	}
+	# gateway: stateless steering before conntrack; blocks owned by this node
+	# are not listed and stay with local conntrack
+	chain steer {
+		type filter hook prerouting priority raw; policy accept;
+	}
+}

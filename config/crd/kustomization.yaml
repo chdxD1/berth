@@ -1,0 +1,3 @@
+resources:
+  - egress.srv6nat.io_egressnats.yaml
+  - egress.srv6nat.io_portblocks.yaml

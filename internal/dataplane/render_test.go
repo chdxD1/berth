@@ -1,0 +1,394 @@
+package dataplane
+
+import (
+	"flag"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+var update = flag.Bool("update", false, "rewrite golden files")
+
+func pfx(s string) netip.Prefix { return netip.MustParsePrefix(s) }
+
+var (
+	eip4   = a("172.18.200.1")
+	eip6   = a("fc00:f853:ccd:e793::c8:1")
+	sidW1  = a("fd5e:6e61:74::242:ac12:2")
+	sidW2  = a("fd5e:6e61:74::242:ac12:3")
+	nodeW1 = a("fc00:f853:ccd:e793::2")
+	nodeW2 = a("fc00:f853:ccd:e793::3")
+)
+
+func testFacts() Facts {
+	return Facts{
+		Links: []LinkFact{
+			{Name: "lo", MTU: 65536, Up: true, Addrs: []netip.Prefix{pfx("127.0.0.1/8"), pfx("::1/128")}},
+			{Name: "eth0", MTU: 1500, Up: true, MAC: "02:42:ac:12:00:04",
+				Addrs: []netip.Prefix{pfx("172.18.0.4/16"), pfx("fc00:f853:ccd:e793::4/64"), pfx("fe80::42:acff:fe12:4/64")}},
+			{Name: "veth1", MTU: 1500, Up: true, Addrs: []netip.Prefix{pfx("10.244.0.1/32")}},
+		},
+		DefaultDev4: "eth0", DefaultDev6: "eth0",
+	}
+}
+
+var (
+	all4, all6 = []netip.Prefix{pfx("0.0.0.0/0")}, []netip.Prefix{pfx("::/0")}
+	// the CRD default bypass list split by family
+	byp4 = []netip.Prefix{pfx("10.0.0.0/8"), pfx("172.16.0.0/12"), pfx("192.168.0.0/16"), pfx("169.254.0.0/16")}
+	byp6 = []netip.Prefix{pfx("fc00::/7"), pfx("fe80::/10")}
+)
+
+var excl4 = []netip.Prefix{pfx("10.244.0.0/16"), pfx("10.96.0.0/16"), pfx("172.18.0.2/32"), pfx("172.18.0.3/32"), pfx("10.244.3.0/24")}
+var excl6 = []netip.Prefix{pfx("fd00:10:244::/56"), pfx("fd00:10:96::/112"), pfx("fc00:f853:ccd:e793::2/128")}
+
+// Source node, one active block per family.
+func stateSource() State {
+	return State{NodeName: "w1", LocalSID: sidW1, Egresses: []EgressState{{Name: "web", Families: []FamilyState{
+		{Family: 4, EgressIP: eip4, LocalPodIPs: []netip.Addr{a("10.244.1.2"), a("10.244.1.3")},
+			ActiveBlocks: []PortRange{{1024, 1087}}, ExcludedCIDRs: excl4, Destinations: all4},
+		{Family: 6, EgressIP: eip6, LocalPodIPs: []netip.Addr{a("fd00:10:244:1::2")},
+			ActiveBlocks: []PortRange{{2048, 2111}}, ExcludedCIDRs: excl6, Destinations: all6},
+	}}}}
+}
+
+// Source node with two active blocks and a draining one.
+func stateMultiBlock() State {
+	s := stateSource()
+	f := &s.Egresses[0].Families[0]
+	f.ActiveBlocks = []PortRange{{1024, 1087}, {4096, 4159}}
+	f.DrainingBlocks = []PortRange{{8192, 8255}}
+	g := &s.Egresses[0].Families[1]
+	g.ActiveBlocks = []PortRange{{2048, 2111}, {3072, 3135}}
+	return s
+}
+
+// Source node, two egresses selecting the same pod (and one pod only the
+// first selects): alpha NATs everything except the default bypass ranges with
+// two blocks, beta only 172.18.250.12 / its IPv6 equivalent plus a more
+// specific hole inside the bypass ranges.
+func stateDestinations() State {
+	beta4, beta6 := a("172.18.201.1"), a("fc00:f853:ccd:e793::c9:1")
+	return State{NodeName: "w1", LocalSID: sidW1, Egresses: []EgressState{
+		{Name: "alpha", Families: []FamilyState{
+			{Family: 4, EgressIP: eip4, LocalPodIPs: []netip.Addr{a("10.244.1.2"), a("10.244.1.3")},
+				ActiveBlocks: []PortRange{{1024, 1087}, {4096, 4159}}, ExcludedCIDRs: excl4, Destinations: all4, BypassCIDRs: byp4},
+			{Family: 6, EgressIP: eip6, LocalPodIPs: []netip.Addr{a("fd00:10:244:1::2")},
+				ActiveBlocks: []PortRange{{2048, 2111}}, ExcludedCIDRs: excl6, Destinations: all6, BypassCIDRs: byp6},
+		}},
+		{Name: "beta", Families: []FamilyState{
+			{Family: 4, EgressIP: beta4, LocalPodIPs: []netip.Addr{a("10.244.1.2")},
+				ActiveBlocks: []PortRange{{5120, 5183}}, ExcludedCIDRs: excl4,
+				Destinations: pfxs("172.18.250.12/32", "172.18.0.0/16")},
+			{Family: 6, EgressIP: beta6, LocalPodIPs: []netip.Addr{a("fd00:10:244:1::2")},
+				ActiveBlocks: []PortRange{{6144, 6207}}, ExcludedCIDRs: excl6,
+				Destinations: pfxs("fc00:f853:ccd:e793::250:12/128", "fc00:f853:ccd:e793::/64")},
+		}},
+	}}
+}
+
+// Gateway only (control-plane, no local pods), two remote nodes.
+func stateGateway() State {
+	return State{NodeName: "cp", LocalSID: a("fd5e:6e61:74::242:ac12:4"), Egresses: []EgressState{{Name: "web", Families: []FamilyState{
+		{Family: 4, EgressIP: eip4, IsGateway: true, RemoteBlocks: []RemoteBlock{
+			{Range: PortRange{1024, 1087}, NodeName: "w1", NodeSID: sidW1, NodeAddr: nodeW1},
+			{Range: PortRange{4096, 4159}, NodeName: "w1", NodeSID: sidW1, NodeAddr: nodeW1},
+			{Range: PortRange{1088, 1151}, NodeName: "w2", NodeSID: sidW2, NodeAddr: nodeW2},
+		}},
+		{Family: 6, EgressIP: eip6, IsGateway: true, RemoteBlocks: []RemoteBlock{
+			{Range: PortRange{2048, 2111}, NodeName: "w2", NodeSID: sidW2, NodeAddr: nodeW2},
+		}},
+	}}}}
+}
+
+// Gateway that is also a source node: its own blocks stay out of the steering maps.
+func stateGatewaySource() State {
+	s := stateGateway()
+	f := &s.Egresses[0].Families[0]
+	f.LocalPodIPs = []netip.Addr{a("10.244.0.5")}
+	f.ActiveBlocks = []PortRange{{9216, 9279}}
+	f.ExcludedCIDRs = excl4
+	f.Destinations = all4
+	return s
+}
+
+func golden(t *testing.T, name, got string) {
+	t.Helper()
+	p := filepath.Join("testdata", name)
+	if *update {
+		if err := os.WriteFile(p, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("%v (run with -update)", err)
+	}
+	if string(want) != got {
+		t.Errorf("%s mismatch\n--- got ---\n%s\n--- want ---\n%s", name, got, want)
+	}
+}
+
+func render(t *testing.T, s State) Desired {
+	t.Helper()
+	d, err := Render(Normalize(s), DefaultOptions(), testFacts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// describe renders the non-nft part of Desired in a stable text form.
+func describe(d Desired) string {
+	var b strings.Builder
+	w := func(s string) { b.WriteString(s + "\n") }
+	for _, l := range d.Links {
+		w("link " + l.Name + " " + l.Kind + " table=" + itoa(l.Table) + " mtu=" + itoa(l.MTU) + " addr=" + l.Addr)
+	}
+	for _, s := range d.Sysctls {
+		w("sysctl " + s.Path + "=" + s.Value)
+	}
+	for _, r := range d.Routes {
+		w("route -" + itoa(r.Family) + " " + r.Dst.String() + " " + strings.Join(r.Spec, " ") + " table " + itoa(r.Table))
+	}
+	for _, r := range d.Rules {
+		w("rule -" + itoa(r.Family) + " " + strings.Join(ruleSel(r), " "))
+	}
+	for _, p := range d.Proxies {
+		w("proxy " + p.Addr.String() + " dev " + p.Dev)
+	}
+	for _, x := range d.Warnings {
+		w("warning " + x)
+	}
+	return b.String()
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
+
+func TestRenderGolden(t *testing.T) {
+	for name, s := range map[string]State{
+		"source":         stateSource(),
+		"multiblock":     stateMultiBlock(),
+		"gateway":        stateGateway(),
+		"gateway_source": stateGatewaySource(),
+		"destinations":   stateDestinations(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := render(t, s)
+			golden(t, name+".nft", d.NFT)
+			golden(t, name+".ip", describe(d))
+		})
+	}
+}
+
+func TestRenderEmpty(t *testing.T) {
+	d := render(t, State{NodeName: "n", LocalSID: sidW1})
+	if d.NFT != "" || len(d.Links)+len(d.Routes)+len(d.Rules)+len(d.Proxies)+len(d.Sysctls) != 0 {
+		t.Fatalf("empty state must render nothing: %+v", d)
+	}
+	// Pods selected but no block yet (policy Allow): no NAT, no guard, no
+	// source role; the table only holds the (empty) base chains.
+	s := stateSource()
+	for i := range s.Egresses[0].Families {
+		s.Egresses[0].Families[i].ActiveBlocks = nil
+	}
+	if d := render(t, s); strings.Contains(d.NFT, "snat") || strings.Contains(d.NFT, "vmap") || d.Source || len(d.Links) != 0 {
+		t.Fatalf("no blocks, Allow -> no verdicts: %+v", d)
+	}
+}
+
+func TestDrainingOnlyKeepsDecapButNoSNAT(t *testing.T) {
+	s := stateSource()
+	f := &s.Egresses[0].Families[0]
+	f.DrainingBlocks, f.ActiveBlocks = f.ActiveBlocks, nil
+	s.Egresses[0].Families = s.Egresses[0].Families[:1]
+	d := render(t, s)
+	if !d.Source || strings.Contains(d.NFT, "snat") || !strings.Contains(d.NFT, "sid_rx") {
+		t.Fatalf("draining-only must keep the decap and drop SNAT:\n%s", d.NFT)
+	}
+}
+
+func TestGatewaySourceOwnBlocksNotSteered(t *testing.T) {
+	d := render(t, stateGatewaySource())
+	if strings.Contains(d.NFT, "9216") && strings.Count(d.NFT, "9216-9279") != 1 {
+		t.Fatalf("own block must only appear in the snat rule:\n%s", d.NFT)
+	}
+	steer := d.NFT[strings.Index(d.NFT, "map s0_v4_l4"):]
+	if strings.Contains(steer, "9216") {
+		t.Fatalf("own block in steering maps:\n%s", steer)
+	}
+	if !strings.Contains(d.NFT, "snat ip to 172.18.200.1:9216-9279") {
+		t.Fatalf("own block not used for SNAT:\n%s", d.NFT)
+	}
+	// Remote blocks equal to own node's name are ignored defensively.
+	s := stateGatewaySource()
+	s.Egresses[0].Families[0].RemoteBlocks = append(s.Egresses[0].Families[0].RemoteBlocks,
+		RemoteBlock{Range: PortRange{9216, 9279}, NodeName: "cp", NodeSID: sidW1, NodeAddr: nodeW1})
+	if d2 := render(t, s); d2.NFT != d.NFT {
+		t.Fatal("self remote block must be ignored")
+	}
+}
+
+func TestMarkAllocation(t *testing.T) {
+	opt := DefaultOptions()
+	mk := func(names ...string) State {
+		var rbs []RemoteBlock
+		for i, n := range names {
+			rbs = append(rbs, RemoteBlock{Range: PortRange{uint16(1024 + 64*i), uint16(1087 + 64*i)}, NodeName: n, NodeSID: sidW1, NodeAddr: nodeW1})
+		}
+		return State{NodeName: "gw", Egresses: []EgressState{{Name: "e", Families: []FamilyState{{Family: 4, EgressIP: eip4, IsGateway: true, RemoteBlocks: rbs}}}}}
+	}
+	names := []string{}
+	for i := 0; i < 255; i++ {
+		names = append(names, "node-"+strconv.Itoa(i))
+	}
+	rs, err := allocateRemotes(mk(names...), opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[uint32]bool{}
+	for _, r := range rs {
+		if r.Mark == 0 || r.Mark&^opt.MarkMask != 0 || seen[r.Mark] || r.Table != GatewayTableBase+r.Slot {
+			t.Fatalf("bad allocation %+v", r)
+		}
+		seen[r.Mark] = true
+	}
+	if _, err := allocateRemotes(mk(append(names, "one-too-many")...), opt); err == nil {
+		t.Fatal("want capacity error")
+	}
+	// Deterministic, and a node keeps its slot when an unrelated node is added.
+	a1, _ := allocateRemotes(mk("alpha", "beta"), opt)
+	a2, _ := allocateRemotes(mk("beta", "alpha", "gamma"), opt)
+	slot := map[string]int{}
+	for _, r := range a2 {
+		slot[r.Name] = r.Slot
+	}
+	for _, r := range a1 {
+		if slot[r.Name] != r.Slot {
+			t.Fatalf("%s moved from %d to %d", r.Name, r.Slot, slot[r.Name])
+		}
+	}
+	// Shifted masks.
+	opt2 := Options{MarkMask: 0x00ff0000}
+	r2, err := allocateRemotes(mk("x"), opt2)
+	if err != nil || r2[0].Mark&^0x00ff0000 != 0 || r2[0].Mark == 0 {
+		t.Fatalf("shifted: %+v %v", r2, err)
+	}
+	for _, bad := range []uint32{0, 0x0101, 0xc000, 0x4000} {
+		if (Options{MarkMask: bad}).validate() == nil {
+			t.Fatalf("mask %#x must be rejected", bad)
+		}
+	}
+}
+
+func TestMergePrefixes(t *testing.T) {
+	got := mergePrefixes([]netip.Prefix{pfx("10.244.3.0/24"), pfx("10.244.0.0/16"), pfx("10.244.0.0/16"), pfx("172.18.0.2/32"), pfx("10.1.2.3/8")})
+	want := "[10.0.0.0/8 172.18.0.2/32]"
+	if s := fmtPrefixes(got); s != want {
+		t.Fatalf("got %s want %s", s, want)
+	}
+}
+
+func fmtPrefixes(ps []netip.Prefix) string {
+	var parts []string
+	for _, p := range ps {
+		parts = append(parts, p.String())
+	}
+	return "[" + strings.Join(parts, " ") + "]"
+}
+
+func TestUplinkAndTunnelMTU(t *testing.T) {
+	f := testFacts()
+	f.Links[1].MTU = 9000
+	d, err := Render(Normalize(stateGateway()), DefaultOptions(), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mtu int
+	for _, l := range d.Links {
+		if l.Name == TunnelDev {
+			mtu = l.MTU
+		}
+	}
+	if mtu != 8960 {
+		t.Fatalf("tunnel mtu %d", mtu)
+	}
+	// An EIP outside every connected prefix gets a route but no proxy entry.
+	s := stateGateway()
+	s.Egresses[0].Families[0].EgressIP = a("198.51.100.7")
+	d = render(t, s)
+	for _, p := range d.Proxies {
+		if p.Addr.Is4() {
+			t.Fatalf("unexpected proxy %v", p)
+		}
+	}
+	if len(d.Warnings) != 1 {
+		t.Fatalf("warnings: %v", d.Warnings)
+	}
+}
+
+// TestNFTSyntax loads every golden ruleset with `nft -c` (check only). It
+// needs root (CAP_NET_ADMIN) and is skipped otherwise:
+//
+//	sudo env PATH=$PATH CGO_ENABLED=0 go test ./internal/dataplane -run NFTSyntax
+func TestNFTSyntax(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("nft not installed")
+	}
+	for _, s := range []State{stateSource(), stateMultiBlock(), stateGateway(), stateGatewaySource(), stateDestinations(), stateUnavailable()} {
+		d := render(t, s)
+		cmd := exec.Command("nft", "-c", "-f", "-")
+		cmd.Stdin = strings.NewReader(d.NFT)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("nft -c: %v\n%s\n%s", err, out, d.NFT)
+		}
+	}
+}
+
+// An egress without an active block still shadows less specific egresses for
+// its destinations (they fall through to "no NAT"), but never becomes a verdict.
+func TestInactiveEgressIsNoVerdict(t *testing.T) {
+	s := stateDestinations()
+	for i := range s.Egresses[1].Families {
+		s.Egresses[1].Families[i].ActiveBlocks = nil
+	}
+	d := render(t, s)
+	if strings.Contains(d.NFT, "e1_v") {
+		t.Fatalf("inactive egress must not appear:\n%s", d.NFT)
+	}
+	// 172.18.0.0/16 (beta) shadows alpha's 0.0.0.0/0 only where alpha has no bypass; alpha's
+	// bypass already covers 172.18/16, so check the 172.18.250.12 hole against 0.0.0.0/0:
+	s.Egresses[0].Families[0].BypassCIDRs = nil
+	d = render(t, s)
+	if strings.Contains(d.NFT, "172.18.0.0-172.18.0.1") || !strings.Contains(d.NFT, "172.17.255.255 : jump e0_v4") {
+		t.Fatalf("beta's destinations must be a hole, not fall back to alpha:\n%s", d.NFT)
+	}
+	// Both inactive (policy Allow): no verdict map, the postrouting chain is empty.
+	for i := range s.Egresses[0].Families {
+		s.Egresses[0].Families[i].ActiveBlocks = nil
+	}
+	if d := render(t, s); strings.Contains(d.NFT, "daddr vmap") || strings.Contains(d.NFT, "snat") {
+		t.Fatalf("no active egress -> no verdicts:\n%s", d.NFT)
+	}
+}
+
+func TestNormalizeSortsDestinations(t *testing.T) {
+	a1 := stateDestinations()
+	a2 := stateDestinations()
+	f := &a2.Egresses[1].Families[0]
+	f.Destinations = []netip.Prefix{f.Destinations[1], f.Destinations[0]}
+	if !Equal(a1, a2) {
+		t.Fatal("destination order must not matter")
+	}
+	a2.Egresses[0].Families[0].BypassCIDRs = byp4[:2]
+	if Equal(a1, a2) {
+		t.Fatal("bypass change must be a state change")
+	}
+}

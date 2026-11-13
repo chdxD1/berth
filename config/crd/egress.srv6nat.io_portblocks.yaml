@@ -1,0 +1,146 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: portblocks.egress.srv6nat.io
+spec:
+  group: egress.srv6nat.io
+  names:
+    kind: PortBlock
+    listKind: PortBlockList
+    plural: portblocks
+    shortNames:
+    - pb
+    singular: portblock
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.egressNAT
+      name: EgressNAT
+      type: string
+    - jsonPath: .spec.family
+      name: Family
+      type: string
+    - jsonPath: .spec.start
+      name: Start
+      type: integer
+    - jsonPath: .spec.end
+      name: End
+      type: integer
+    - jsonPath: .spec.nodeName
+      name: Node
+      type: string
+    - jsonPath: .status.state
+      name: State
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: PortBlock is one claimed block of ports (also ICMP echo ids)
+          for an EgressNAT.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: PortBlockSpec describes one claimed block. It is immutable.
+            properties:
+              egressIP:
+                description: EgressIP is the egress address this block belongs to.
+                type: string
+              egressNAT:
+                description: EgressNAT is the name of the owning EgressNAT.
+                minLength: 1
+                type: string
+              end:
+                description: End is the last port (inclusive).
+                format: int32
+                maximum: 65535
+                minimum: 0
+                type: integer
+              family:
+                description: Family is an IP family.
+                enum:
+                - IPv4
+                - IPv6
+                type: string
+              nodeAddress:
+                description: NodeAddress is the node's IPv6 InternalIP.
+                maxLength: 45
+                type: string
+                x-kubernetes-validations:
+                - message: must be an IPv6 address
+                  rule: isIP(self) && ip(self).family() == 6
+              nodeName:
+                description: NodeName is the node owning the block.
+                minLength: 1
+                type: string
+              nodeSID:
+                description: NodeSID is the SRv6 SID of the owning node (IPv6 address).
+                maxLength: 45
+                type: string
+                x-kubernetes-validations:
+                - message: must be an IPv6 address
+                  rule: isIP(self) && ip(self).family() == 6
+              start:
+                description: Start is the first port (inclusive).
+                format: int32
+                maximum: 65535
+                minimum: 0
+                type: integer
+            required:
+            - egressIP
+            - egressNAT
+            - end
+            - family
+            - nodeAddress
+            - nodeName
+            - nodeSID
+            - start
+            type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
+            - message: start must be <= end
+              rule: self.start <= self.end
+          status:
+            description: PortBlockStatus is the mutable state of a PortBlock.
+            properties:
+              drainingSince:
+                description: DrainingSince is when the block entered Draining.
+                format: date-time
+                type: string
+              state:
+                default: Active
+                description: BlockState is the lifecycle state of a PortBlock.
+                enum:
+                - Active
+                - Draining
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

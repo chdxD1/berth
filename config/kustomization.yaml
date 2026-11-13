@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - crd
+  - rbac/agent.yaml
+  - rbac/controller.yaml
+  - agent-daemonset.yaml
+  - controller-deployment.yaml
+  - metrics-services.yaml
+images:
+  - name: srv6-nat
+    newName: srv6-nat
+    newTag: dev

@@ -1,0 +1,319 @@
+# SRv6 egress-NAT data-path spike: notes
+
+Environment: Ubuntu 26.04 host, kernel 7.0.0-30-generic, kind v0.30.0 (node image Debian 12,
+k8s v1.34.0, nft 1.0.6, iptables 1.8.9 nf_tables backend), kindnet + kube-proxy (iptables mode),
+`ipFamily: dual`. Host nft is 1.1.6.
+
+Files:
+- `kind-config.yaml`: 1 control-plane and 2 workers, dual-stack.
+- `image/Dockerfile`: alpine with socat (built with SCTP), ncat, iputils, tcpdump, iproute2. Used for the world container and the client pods.
+- `spike.sh [all|dataplane|checks]`: creates whatever is missing, applies the dataplane, then runs the 16 checks plus 8 extras. `GW_MODE=ip6tnl|seg6|seg6red`.
+- `teardown.sh [all|dataplane]`.
+- `.kubeconfig` (gitignored) is written by `spike.sh`. Use it with `kubectl --kubeconfig hack/spike/.kubeconfig`.
+
+## Result
+
+`./spike.sh` gives **16/16 PASS** in the default `GW_MODE=ip6tnl`. All 16 also pass with
+`GW_MODE=seg6` and `GW_MODE=seg6red`, but only with a kube-proxy workaround, and those modes fail
+the IPv4 bulk extra (see the gateway section).
+
+What each check does: a client pod on `srv6nat-worker` or `srv6nat-worker2` talks to the world
+container (172.18.250.10 / fc00:f853:ccd:e793::250:10) over TCP, UDP or SCTP, v4 or v6, using
+socat. The world-side socat server replies with `$SOCAT_PEERADDR $SOCAT_PEERPORT`, which is the
+source it saw. For ICMP, the check runs `ping` and a tcpdump on world records the src address and
+echo id. A check passes only when all of these hold:
+1. The pod got the reply.
+2. The source world saw is the EIP.
+3. The port or echo id is inside that worker's block(s).
+4. The worker's `sid_rx` nft counter (packets with `ip6 daddr <its SID>`) increased during the check.
+   This shows the reply came back SRv6-encapsulated from the gateway. tcpdump on the worker's eth0
+   shows the outer packet: `fc00:..::4 (gateway) > fd5e:6e61:74:1::1: IP 172.18.250.10 > 172.18.200.1 ...`.
+
+Other evidence:
+- World's neighbour entries for both EIPs point at the gateway's MAC.
+- Negative control: I deleted worker2's block from the gateway maps, and all 8 worker2 checks FAILed with `sid_rx` unchanged. So no other return path exists.
+
+Sample output (ip6tnl mode, worker1 owns 1024-1535 and 4096-4607):
+```
+PASS  srv6nat-worker   v4 tcp   world saw 172.18.200.1 port/id 1087   SRv6 rx pkts +5
+PASS  srv6nat-worker   v4 udp   world saw 172.18.200.1 port/id 4398   SRv6 rx pkts +1
+PASS  srv6nat-worker   v4 sctp  world saw 172.18.200.1 port/id 1260   SRv6 rx pkts +6
+PASS  srv6nat-worker   v4 icmp  world saw 172.18.200.1 port/id 4529   SRv6 rx pkts +1
+PASS  srv6nat-worker   v6 tcp   world saw fc00:f853:ccd:e793::c8:1 port/id 1381   SRv6 rx pkts +5
+...
+PASS  srv6nat-worker2  v6 icmp  world saw fc00:f853:ccd:e793::c8:1 port/id 1947   SRv6 rx pkts +1
+EXTRA PASS srv6nat-worker v4 icmp-error: port-unreachable steered back (ECONNREFUSED in pod)
+EXTRA PASS srv6nat-worker v4 bulk: 300000 bytes
+...
+RESULT: 16 PASS / 0 FAIL
+```
+Extras, not part of the 16, per worker and family:
+- **icmp-error**: UDP to a closed port on world. The ICMP port-unreachable has to be steered by the port quoted inside it and come back to the pod as ECONNREFUSED.
+- **bulk**: a 300 kB TCP download, so full-size segments go through the encapsulation and PMTUD.
+
+| GW_MODE | 16 checks | icmp-error | bulk v4 | bulk v6 |
+|---|---|---|---|---|
+| ip6tnl (default) | 16/16 | 4/4 | PASS (world learns PMTU 1460) | PASS |
+| seg6red (+ip6tables hole) | 16/16 | 4/4 | **FAIL, 0 bytes (black hole)** | PASS (PMTU 1460) |
+| seg6 (+ip6tables hole) | 16/16 | 4/4 | **FAIL, 0 bytes (black hole)** | PASS (PMTU 1436) |
+
+## Addressing used
+
+| | value |
+|---|---|
+| docker `kind` net | 172.18.0.0/16, fc00:f853:ccd:e793::/64 (nodes got .2/.3/.4 in a **non-deterministic** order: here control-plane = .4) |
+| EIP | 172.18.200.1, fc00:f853:ccd:e793::c8:1 (unused addresses of that subnet) |
+| world | 172.18.250.10, fc00:f853:ccd:e793::250:10 (fixed with `--ip/--ip6`) |
+| pod / svc CIDRs | 10.244.0.0/16, fd00:10:244::/56 / 10.96.0.0/16, fd00:10:96::/112 |
+| SIDs | fd5e:6e61:74:**i**::1/128 (i = 1 worker, 2 worker2). Not a local address on any node |
+| fwmark / table | node i → mark 0x100+i, table 100+i (0x101/101, 0x102/102) |
+| VRF on source nodes | `srv6nat-vrf`, table 4600 |
+
+## Final commands per role
+
+### Source node (`srv6nat-worker`, i=1, blocks 1024-1535 + 4096-4607)
+
+```sh
+# sysctls (all per-netns)
+sysctl -w net.vrf.strict_mode=1                       # End.DT4/DT46 vrftable refuses to work without it
+sysctl -w net.ipv6.conf.all.seg6_enabled=1 net.ipv6.conf.eth0.seg6_enabled=1   # set defensively, see "unknowns"
+
+# decap: End.DT46 into a VRF, then leak back to the main table
+ip link add srv6nat-vrf type vrf table 4600 && ip link set srv6nat-vrf up
+ip -4 addr add 127.0.0.1/8 dev srv6nat-vrf            # needed for IPv4 rp_filter, see gotchas
+sysctl -w net.ipv4.conf.srv6nat-vrf.rp_filter=2
+ip -6 route add fd5e:6e61:74:1::1/128 encap seg6local action End.DT46 vrftable 4600 dev srv6nat-vrf
+ip -4 rule add pref 900 iif srv6nat-vrf lookup main   # before the l3mdev rule (pref 1000)
+ip -6 rule add pref 900 iif srv6nat-vrf lookup main
+```
+```
+table inet srv6nat {
+  set egress_pods4 { type ipv4_addr; elements = { 10.244.1.2 } }
+  set egress_pods6 { type ipv6_addr; elements = { fd00:10:244:1::2 } }
+  set no_nat4 { type ipv4_addr; flags interval; elements = { 10.244.0.0/16, 10.96.0.0/16, 172.18.0.2, 172.18.0.3, 172.18.0.4 } }
+  set no_nat6 { type ipv6_addr; flags interval; elements = { fd00:10:244::/56, fd00:10:96::/112, fc00:f853:ccd:e793::2, fc00:f853:ccd:e793::3, fc00:f853:ccd:e793::4 } }
+  chain blk0_4 { meta l4proto { tcp, udp, sctp, icmp }   snat ip  to 172.18.200.1:1024-1535 }
+  chain blk1_4 { meta l4proto { tcp, udp, sctp, icmp }   snat ip  to 172.18.200.1:4096-4607 }
+  chain blk0_6 { meta l4proto { tcp, udp, sctp, icmpv6 } snat ip6 to [fc00:f853:ccd:e793::c8:1]:1024-1535 }
+  chain blk1_6 { meta l4proto { tcp, udp, sctp, icmpv6 } snat ip6 to [fc00:f853:ccd:e793::c8:1]:4096-4607 }
+  chain egress {
+    type nat hook postrouting priority srcnat - 10; policy accept;     # -> runs before kindnet/kube-proxy MASQUERADE
+    ip  saddr @egress_pods4 ip  daddr != @no_nat4 meta l4proto { tcp, udp, sctp, icmp }   numgen inc mod 2 vmap { 0 : jump blk0_4, 1 : jump blk1_4 }
+    ip6 saddr @egress_pods6 ip6 daddr != @no_nat6 meta l4proto { tcp, udp, sctp, icmpv6 } numgen inc mod 2 vmap { 0 : jump blk0_6, 1 : jump blk1_6 }
+  }
+}
+```
+A node with a single block gets the snat statement inline, for example
+`... meta l4proto { tcp, udp, sctp, icmp } snat ip to 172.18.200.1:1536-2047`.
+The `rx_debug` chain / `sid_rx` counter in spike.sh only provides observability.
+
+### Gateway (`srv6nat-control-plane`)
+
+```sh
+# attract the EIP on the L2 without owning it
+ip link add srv6nat-eip type dummy && ip link set srv6nat-eip up
+ip -4 route add 172.18.200.1/32 dev srv6nat-eip                # REQUIRED for proxy ARP (route must leave via another dev)
+ip -6 route add fc00:f853:ccd:e793::c8:1/128 dev srv6nat-eip    # not needed for proxy NDP; sinks unsteered packets
+ip -4 neigh add proxy 172.18.200.1 dev eth0
+sysctl -w net.ipv6.conf.eth0.proxy_ndp=1
+ip -6 neigh add proxy fc00:f853:ccd:e793::c8:1 dev eth0
+sysctl -w net.ipv4.neigh.eth0.proxy_delay=0 net.ipv6.neigh.eth0.proxy_delay=0   # optional (default random 0-0.8s delay for proxied answers)
+sysctl -w net.ipv4.conf.all.send_redirects=0 net.ipv4.conf.eth0.send_redirects=0 # precaution, not shown to be needed
+
+# encap device: collect_md ip6tnl, IPv4-in-IPv6 and IPv6-in-IPv6
+ip link add srv6nat-tnl type ip6tnl mode any external
+ip link set srv6nat-tnl mtu 1460 up
+
+# per source node i (SID_i, node IPv6 NH_i)
+ip -6 route add fd5e:6e61:74:1::1/128 via fc00:f853:ccd:e793::2 dev eth0
+ip -4 route add default encap ip6 dst fd5e:6e61:74:1::1 hoplimit 64 dev srv6nat-tnl table 101
+ip -6 route add default encap ip6 dst fd5e:6e61:74:1::1 hoplimit 64 dev srv6nat-tnl table 101
+ip -4 rule add pref 100 fwmark 0x101 lookup 101
+ip -6 rule add pref 100 fwmark 0x101 lookup 101
+# (same with ::2 / fd5e:6e61:74:2::1 / 0x102 / 102 for worker2)
+```
+```
+table inet srv6nat {
+  map blk_l4   { typeof th dport : meta mark; flags interval; elements = { 1024-1535 : 0x101, 4096-4607 : 0x101, 1536-2047 : 0x102 } }
+  map blk_echo { typeof icmp id  : meta mark; flags interval; elements = { 1024-1535 : 0x101, 4096-4607 : 0x101, 1536-2047 : 0x102 } }
+  chain steer {
+    type filter hook prerouting priority raw; policy accept;           # before conntrack (-200)
+    ip  daddr 172.18.200.1 meta l4proto { tcp, udp, sctp } meta mark set th dport map @blk_l4
+    ip  daddr 172.18.200.1 icmp type echo-reply           meta mark set icmp id map @blk_echo
+    ip6 daddr fc00:f853:ccd:e793::c8:1 meta l4proto { tcp, udp, sctp } meta mark set th dport map @blk_l4
+    ip6 daddr fc00:f853:ccd:e793::c8:1 icmpv6 type echo-reply         meta mark set icmpv6 id map @blk_echo
+    jump steer_icmp_err
+    ip  daddr 172.18.200.1 notrack
+    ip6 daddr fc00:f853:ccd:e793::c8:1 notrack
+  }
+  chain steer_icmp_err { ... see "ICMP errors" below ... }
+}
+```
+On the wire this is IPv6 (src = gateway eth0, dst = SID, next-header 4 or 41, no SRH, no
+dest-opt/encap-limit header). That is exactly the SRv6 H.Encaps.Red form with one SID, so
+End.DT46 on the node accepts it.
+
+## Answers to the unknowns
+
+### 1. ICMP echo id restricted to the block (VERIFIED)
+`meta l4proto icmp snat ip to EIP:1024-1535` and `meta l4proto icmpv6 snat ip6 to [EIP6]:1024-1535`
+are accepted by nft 1.0.6 and applied by the kernel. NAT treats the echo id as the "port".
+World observed ids such as 1151, 1279, 4529 (worker1) and 1701, 2040 (worker2), always inside the
+right block. The ICMP rule can share one rule with tcp/udp/sctp:
+`meta l4proto { tcp, udp, sctp, icmp } snat ip to EIP:lo-hi`. The `meta l4proto` match is what makes
+nft accept a port range. No iptables fallback was needed.
+
+### 2. Multi-block egress (VERIFIED for both families, with a caveat)
+- **Works (v4 and v6):** `numgen inc mod N vmap { 0 : jump blk0, 1 : jump blk1 }`, where each block
+  chain holds one `snat ... to EIP:range` rule, as shown above. Verified: worker1 flows landed in
+  both 1024-1535 and 4096-4607.
+- **Works for v4 only:** `snat ip to numgen inc mod 2 map { 0 : 172.18.200.1 . 1024-1535, 1 : 172.18.200.1 . 4096-4607 }`.
+- **Fails for v6:** the same form with an IPv6 address is rejected with `Could not process rule: No data available`,
+  in both nft 1.0.6 (node) and 1.1.6 (host). `nft --debug=netlink` shows that userspace emits
+  `nat snat ip6 addr_min reg 1 addr_max reg 3 proto_min reg 2 proto_max reg 4`. Those are 16-byte register indices
+  that don't match the 40-byte concatenated data layout. The kernel's register-initialisation
+  tracking rejects the load of an unwritten register (ENODATA). This is a userspace bug, so avoid
+  this form.
+- **When a block runs out (VERIFIED with tiny blocks):** the kernel does not fall back to the other block.
+  - Two 2-port blocks: 4 concurrent UDP flows got 1024, 4096, 1025, 4097. Flows 5-8 were dropped (`conntrack -S` showed insert_failed/drop).
+  - Blocks of 1 and 4 ports with numgen alternating: flows 1,2,3,4,5,6 got 1024, 4096, *drop*, 4097, *drop*, 4098. Flows sent to the full block are dropped while the other block still has free ports.
+  - The controller should prefer contiguous allocations, or weight the numgen distribution by block size. Exhaustion is per (dst ip, dst port, proto) tuple, as usual for NAT.
+
+### 3. Attracting the EIP on the gateway without owning it (VERIFIED)
+- **IPv4:** `ip neigh add proxy EIP dev eth0` works **only together with** `ip route add EIP/32 dev <dummy>`.
+  Without that route world's ARP stays INCOMPLETE. The kernel answers a proxy entry only when the
+  route to the target leaves through a device other than the one the request came in on. No
+  `proxy_arp` sysctl is needed. Forwarding must be on, which it is in kind.
+- **IPv6:** `proxy_ndp=1` plus `ip -6 neigh add proxy EIP6 dev eth0` works **without** any route.
+  I kept the dummy route anyway as a sink for unsteered packets.
+- World's neighbour table showed both EIPs pointing at the gateway's MAC. The EIP is never a local
+  address, so packets go through policy routing, not to INPUT.
+- Workers sending with src=EIP do not poison world's ARP cache: world's entry stayed on the gateway
+  MAC throughout. By code reading, `arp_solicit` uses the packet's source only if it is a local
+  address, and the EIP isn't one on the workers, so `arp_announce` was not needed.
+
+### 4. Return steering on the gateway (VERIFIED)
+- A filter chain at priority raw sets the mark from an interval map (`th dport` covers tcp, udp and sctp, since the dst port sits at offset 2 in all three), then `notrack`.
+- **ICMP echo id gotcha:** `icmp id map @m` fails if `@m` is typed `inet_service` ("datatype mismatch").
+  Use `typeof icmp id : meta mark`. The same map works for `icmpv6 id`. tcp/udp/sctp need a
+  separate `typeof th dport` map, so the controller fills two maps with the same intervals.
+- **Mark bits:** stay clear of kube-proxy's 0x4000 (masquerade) and 0x8000. The skb mark survives encapsulation, so a 0x4000 bit would get the *outer* packet masqueraded. Cilium uses 0x0F00, which collides with 0x1xx. The controller should make mark and mask configurable.
+- **seg6 lwtunnel encap (`encap seg6 mode encap|encap.red`) is broken by kube-proxy.** The inner
+  route lookup redirects to `seg6_input`, which encapsulates (resetting ct) and hands the outer
+  packet to `ip6_forward`. The outer packet never went through conntrack, so it is `ct state invalid` in FORWARD and
+  kube-proxy's `KUBE-FORWARD -m conntrack --ctstate INVALID -j DROP` (ip6 filter) drops it.
+  Verified with nft trace and that rule's counter. Not tracking the inner packet makes no
+  difference. `nf_hooks_lwtunnel` doesn't help either: it only adds a POSTROUTING hook for the inner packet.
+  - Workaround used in `GW_MODE=seg6*`: `ip6tables -I FORWARD 1 -m mark --mark 0x100/0xff00 -j ACCEPT`.
+    Removing it makes every return drop again (verified).
+  - Assumption, not tested: kube-proxy skips that DROP rule when `conntrack.tcpBeLiberal` is set.
+- **seg6 lwtunnel also black-holes oversized IPv4.** With `GW_MODE=seg6/seg6red`, the IPv4 300 kB download
+  got 0 bytes and world never learned a PMTU, while IPv6 worked (PMTU 1436/1460).
+- **The chosen `ip6tnl ... external` + `encap ip6 dst SID hoplimit 64` avoids both problems.** The inner packet is forwarded
+  normally (it is untracked, which the INVALID rule doesn't match). The tunnel transmits the outer packet as a
+  locally generated packet (OUTPUT → conntrack NEW → POSTROUTING) and generates frag-needed/PTB
+  towards world (world learned PMTU 1460 for both families, and bulk passes).
+  - `hoplimit 64` is mandatory. A collect_md key with ttl 0 would produce hop limit 0 (code-reading assumption; I always set it).
+  - The device MTU defaults to 1452 (it reserves room for an encap-limit option that external mode doesn't send). I set it to 1460.
+- The seg6 outer route lookup carries the skb mark, so in seg6 modes the SID /128 route must also be in table T or it loops back into the default encap. ip6tnl mode doesn't need this (tunnel fwmark 0), but spike.sh adds it anyway.
+
+### 5. Decap on the source node: End.DT46 vrftable + VRF (VERIFIED, chosen)
+- `seg6local action End.DT46 vrftable 4600 dev srv6nat-vrf` handles both families with one SID.
+- After decap the VRF receive path runs PREROUTING with `iif srv6nat-vrf`. nft trace showed the inner packet entering prerouting with `iif "srv6nat-vrf"` and conntrack de-NATing it (dst 172.18.200.1 id 1500 became 10.244.1.2 id 18681) **without** `nf_hooks_lwtunnel`. That sysctl stayed 0 everywhere. It is a global static key that can't be turned off again, so it's good not to need it.
+- The rule `iif srv6nat-vrf lookup main` (pref 900, before l3mdev 1000) then routes the de-NATed packet to the pod's /32 veth route in main.
+- IPv6 worked right away. IPv4 needed a fix (see gotchas: rp_filter on an address-less VRF).
+- Alternatives:
+  - `End.DT6 table 254` (legacy, no VRF): **fails** without nf_hooks_lwtunnel. The inner packet never hits PREROUTING (counter stayed 0), so there is no de-NAT and no reply (verified for v6).
+  - End.DX4/DT4 legacy would need `nf_hooks_lwtunnel=1` for the same reason. Not tried, because that sysctl is global and irreversible.
+  - A local SID plus an `ip6tnl external` decap device should also work (full PREROUTING on the tunnel device). Not tried, since DT46 was enough.
+- `seg6_enabled`: the transit packets carry no SRH (ip6tnl mode) or SRH with segleft 0. I set it to 1 on all/eth0 and did not test with 0.
+- No conntrack zone issues were seen. Everything is in zone 0, and the outer packet's own ct entry (proto 4/41 generic) is harmless.
+
+### 6. Gateway that is also a source node (NOT tested, analysis)
+No fundamental obstacle. Its own blocks must be excluded from both the mark maps and the notrack
+rule, so that conntrack on the gateway can de-NAT the replies in PREROUTING. After de-NAT, dst is a
+local pod IP and plain routing delivers it (the dummy EIP route only applies before de-NAT, and
+reverse NAT happens in the conntrack/nat PREROUTING hook, before the routing decision).
+
+Required change: `notrack` must apply only to steered packets. For example:
+`... meta mark set th dport map @blk_l4` + `meta mark & 0xff00 == 0x100 notrack`, or a verdict map
+whose entries for the gateway's own blocks are `accept`.
+
+Its egress side is the same as any source node. Its own echo replies and ICMP errors follow the same logic.
+
+### 7. Stretch: steering inbound ICMP errors (VERIFIED for port-unreachable, v4+v6)
+Raw payload offsets relative to the ICMP header (`@th`) work:
+```
+ip  daddr EIP4 icmp type { destination-unreachable, time-exceeded, parameter-problem } @th,64,8 0x45 @th,136,8 { 6, 17, 132 } meta mark set @th,224,16 map { <blocks> }
+ip  daddr EIP4 icmp type { ... } @th,64,8 0x45 @th,136,8 1 @th,224,8 8 meta mark set @th,256,16 map { <blocks> }     # quoted echo request -> id
+ip6 daddr EIP6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } @th,112,8 { 6, 17, 132 } meta mark set @th,384,16 map { <blocks> }
+ip6 daddr EIP6 icmpv6 type { ... } @th,112,8 58 @th,384,8 128 meta mark set @th,416,16 map { <blocks> }
+```
+- The quoted packet is EIP→world, so the quoted **source** port (or echo id) selects the node.
+- The maps are anonymous because raw-payload keys are plain integers. A `typeof th dport` named map gives a type mismatch, by analogy with the icmp id case (not separately tried).
+- Limitations: this assumes no IPv4 options in the quoted header (checked via `0x45`) and no IPv6 extension headers in the quote.
+- Verified: without these rules, UDP to a closed port on world just timed out in the pod. With them, the pod gets ECONNREFUSED (v4 and v6), so conntrack on the node treated the error as RELATED and reverse-NATed it.
+- PTB / frag-needed use the same rules but were not sent explicitly.
+
+## Gotchas and dead ends (chronological)
+
+1. **Docker build had no network** on the default bridge here (apk fetch "temporary error"). Fixed with `docker build --network host`.
+2. kind node IPs are handed out in a non-deterministic order (control-plane got .4). Discover them; don't hardcode.
+3. `docker cp` into a kind node's `/tmp` is invisible (tmpfs over it). Pipe into `nft -f -` instead.
+4. kind nodes have no tcpdump. I used the host tcpdump in the node netns (`nsenter -n -t <pid> tcpdump ...`) instead of `apt-get install`. `conntrack` and `nft` are present in the node image.
+5. `fwd` is a reserved word in nft (chain name `fwd` gives a syntax error).
+6. nft one-liners: the closing `}` of a chain needs a newline or `;` before it.
+7. A jumped-to chain that holds `snat ... :port-range` needs its own `meta l4proto {...}` match, or nft refuses the port range.
+8. `icmp id map` needs a `typeof icmp id` map. See unknown 4.
+9. IPv6 `snat to numgen map { k : addr . range }` is an nft userspace register bug (ENODATA). See unknown 2.
+10. **seg6 input encap vs kube-proxy INVALID drop** and the IPv4 PMTU black hole. See unknown 4. This is why the default is the ip6tnl gateway.
+11. **IPv4 after End.DT46 into the VRF was dropped silently.** `ip route get <pod> from <world> iif srv6nat-vrf` returned EINVAL. `trace-cmd -p function_graph -g ip_route_input_slow` showed `__fib_validate_source` failing: a VRF device with **no IPv4 address** takes the `no_addr → last_resort → e_rpf` path whenever effective rp_filter != 0. Effective rp_filter is max(conf.all, conf.dev), and kind sets all=1. Two fixes, both verified:
+    - `conf.all.rp_filter=0` plus `conf.srv6nat-vrf.rp_filter=0`. This changes the node-wide `all` value.
+    - Give the VRF an IPv4 address (`127.0.0.1/8`, the usual VRF idiom) and set `rp_filter=2` on it. Chosen, because it leaves `all` alone.
+12. socat SCTP client with `echo hi | socat ...` gets no answer. On stdin EOF socat does `shutdown(SHUT_WR)`, and since SCTP has no half-close that ends the association. Keep stdin open (`(echo hi; sleep 2) | socat ...`).
+13. In the seg6-mode experiments the ACCEPT hole I added by hand (`0x100/0xf00`) didn't match the script's delete pattern (`0x100/0xff00`). That briefly made "seg6 works without a hole" look true. It doesn't.
+14. `/proc/sys` is read-only in an unprivileged container (world), so `ip route flush cache` fails there. To get a clean PMTU state, recreate world.
+15. `set -o pipefail` + `cmd | grep -q` can falsely fail (SIGPIPE to cmd). The script uses `grep >/dev/null`.
+
+## Kernel / sysctl prerequisites
+- Modules (host): `vrf`, `ip6_tunnel` (gateway encap device), `sctp`, `nft_nat`/`nf_nat`. SCTP conntrack is built in (`CONFIG_NF_CT_PROTO_SCTP=y`). `CONFIG_IPV6_SEG6_LWTUNNEL=y`. The vrf and ip6_tunnel modules were already loaded; nothing extra was modprobed.
+- Source node:
+  - `net.vrf.strict_mode=1`. This is per-netns, and it means no two VRFs may share a table, which could clash with other VRF users.
+  - `net.ipv6.conf.{all,eth0}.seg6_enabled=1` (set defensively).
+  - `net.ipv4.conf.srv6nat-vrf.rp_filter=2` plus an IPv4 address on the VRF.
+  - Forwarding on (kind default).
+- Gateway:
+  - `net.ipv6.conf.eth0.proxy_ndp=1`.
+  - Forwarding on (proxy ARP and NDP both require it).
+  - Optional: `proxy_delay=0`, `send_redirects=0`.
+- **Not** needed: `net.netfilter.nf_hooks_lwtunnel` (stayed 0), `proxy_arp`, `arp_announce`, changes to `conf.all.rp_filter`.
+
+## What the controller must do differently from this manual setup
+- **Discover everything dynamically:**
+  - Node InternalIPs (both families) feed the no-NAT set and the gateway's SID next hops.
+  - Selected pod IPs per node: update the set as pods come and go, and flush conntrack for removed pods or reassigned blocks.
+  - Pod and service CIDRs.
+- **Exclusions:** world/external destinations can share the node subnet, so exclude only cluster CIDRs and node IPs, never the whole node subnet. Protocols other than tcp/udp/sctp/icmp fall through to kindnet's MASQUERADE (node IP). Decide whether that is wanted or whether those should be dropped.
+- **Gateway encap:** use the **ip6tnl external** device (or write an explicit FORWARD exception and accept the IPv4 PMTU black hole if SRH/seg6 is required).
+- **SID routes:** program the gateway's route to each node SID (`SID/128 via nodeIPv6`). In a real fabric this would be advertised. The source node must **not** own its SID as a local address (seg6local route only).
+- **Notrack scope:** notrack only steered packets if the gateway can also be a source (see unknown 6). As written, everything to the EIP is notracked and unmatched packets sink into the dummy.
+- **Marks and tables:** make mark, mask, table numbers, rule prefs (100 on the gateway, 900 on nodes) and the VRF table configurable, and check them against the CNI (kube-proxy 0x4000/0x8000, Cilium 0x0F00).
+- **Multi-block:** use one chain per block plus a numgen vmap. Expect drops when the chosen block is exhausted (no fallback), and prefer contiguous blocks.
+- **Hardcoded pieces:** the spike hardcodes the VRF address `127.0.0.1/8` and the `rp_filter=2` workaround. Keep both in the agent.
+- **Undocumented failure modes:** watch kube-proxy's `KUBE-FORWARD` INVALID drop (any design where a forwarded packet skips conntrack hits it), and the `nf_hooks_lwtunnel` global static key (don't enable it).
+- **Real networks:** the source node emits packets with src=EIP, a non-local address. Clouds with source/destination checks, or anti-spoofing on the L2, will drop them. The docker bridge doesn't.
+- **MTU:** encapsulation costs 40 bytes (64 with SRH). PMTUD works in ip6tnl mode. Consider MSS clamping on source nodes for paths where ICMP is filtered.
+- **Unverified:** I did not test gateway-as-source, explicit PTB/frag-needed steering, `seg6_enabled=0`, or behaviour with kube-proxy in nftables mode or with other CNIs.
+
+## Addendum: per-egress destination selection (interval verdict maps)
+Verified for both families against nft 1.0.6 (agent image / kind node) and 1.1.6 (host), kernel 7.0:
+```
+map g0_v6_dst { type ipv6_addr : verdict; flags interval
+  elements = { ::-fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff : jump e0_v6, fc00:f853:ccd:e793::250:10 : jump e1_v6, ... } }
+ip6 saddr @g0_v6_pods ip6 daddr vmap @g0_v6_dst
+```
+- Ranges `a-b : jump chain` (any alignment, including `0.0.0.0-...` / `...-ffff:ffff:...`) load and look up correctly (`nft get element` hits inside a range, misses in a gap = no NAT).
+- No v6 problem here: the broken form is only `snat to numgen map { k : addr . range }`.
+- Each `jump` target is an ordinary SNAT chain (`meta l4proto {...} snat ... to EIP:range`, or a numgen vmap over block chains).
+- One-line chains `chain x { ... }` are a syntax error (see gotcha 6); the renderer writes chains on separate lines.
+- Test-harness gotcha: a world with several addresses breaks SCTP (multi-homed association, replies may come from another address) and wildcard UDP6 replies (source selection). Bind SCTP listeners per address and mark secondary IPv6 addresses deprecated (`preferred_lft 0`).

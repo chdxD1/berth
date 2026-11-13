@@ -1,0 +1,382 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: egressnats.egress.srv6nat.io
+spec:
+  group: egress.srv6nat.io
+  names:
+    kind: EgressNAT
+    listKind: EgressNATList
+    plural: egressnats
+    shortNames:
+    - enat
+    singular: egressnat
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.egressIPs
+      name: EgressIPs
+      type: string
+    - jsonPath: .status.gatewayNode
+      name: Gateway
+      type: string
+    - jsonPath: .status.blocks.ipv4.allocated
+      name: V4 Blocks
+      type: integer
+    - jsonPath: .status.blocks.ipv6.allocated
+      name: V6 Blocks
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: EgressNAT selects pods that egress with a shared IP using distributed
+          SNAT.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: EgressNATSpec defines the desired state of EgressNAT.
+            properties:
+              blockSize:
+                default: 512
+                description: BlockSize is the number of ports per block; a power of
+                  two in [64,4096].
+                format: int32
+                maximum: 4096
+                minimum: 64
+                type: integer
+                x-kubernetes-validations:
+                - message: blockSize must be a power of two in [64,4096]
+                  rule: self in [64, 128, 256, 512, 1024, 2048, 4096]
+              bypassCIDRs:
+                default:
+                - 10.0.0.0/8
+                - 172.16.0.0/12
+                - 192.168.0.0/16
+                - 169.254.0.0/16
+                - fc00::/7
+                - fe80::/10
+                description: |-
+                  BypassCIDRs are routed normally (not NATed by this egress) unless a more
+                  specific entry of destinations covers them: with the default list a
+                  destination of 0.0.0.0/0 does not NAT private address space, but an
+                  explicit 10.1.0.0/24 destination does. An explicit empty list disables
+                  the fallback (the field is therefore not omitted when empty). Defaults to
+                  the RFC1918, link-local, ULA and IPv6 link-local ranges.
+                items:
+                  maxLength: 49
+                  type: string
+                  x-kubernetes-validations:
+                  - message: must be a CIDR
+                    rule: isCIDR(self)
+                maxItems: 128
+                type: array
+              destinations:
+                default:
+                - 0.0.0.0/0
+                - ::/0
+                description: |-
+                  Destinations are the CIDRs (IPv4 and IPv6 mixed) this egress applies to.
+                  Only prefixes of a family for which the egress has an egress IP are used.
+                  Traffic to a destination covered by one of them (and not by a more
+                  specific bypassCIDRs entry) is NATed with the egress IP.
+                items:
+                  maxLength: 49
+                  type: string
+                  x-kubernetes-validations:
+                  - message: must be a CIDR
+                    rule: isCIDR(self)
+                maxItems: 128
+                minItems: 1
+                type: array
+              egressIPs:
+                description: 'EgressIPs are the shared egress addresses: at least
+                  one, at most one per family.'
+                items:
+                  maxLength: 45
+                  type: string
+                  x-kubernetes-validations:
+                  - message: must be an IP address
+                    rule: isIP(self)
+                maxItems: 2
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: set
+              excludedCIDRs:
+                description: |-
+                  ExcludedCIDRs are destinations that are never NATed (cluster, pod and service CIDRs).
+                  This is a hard exclusion: it always wins over destinations.
+                items:
+                  maxLength: 49
+                  type: string
+                  x-kubernetes-validations:
+                  - message: must be a CIDR
+                    rule: isCIDR(self)
+                maxItems: 64
+                type: array
+              gatewayNodeSelector:
+                additionalProperties:
+                  type: string
+                description: GatewayNodeSelector restricts which nodes may act as
+                  the gateway.
+                type: object
+              namespaceSelector:
+                description: NamespaceSelector selects namespaces whose pods may be
+                  NATed; nil selects all.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              onUnavailable:
+                default: Drop
+                description: |-
+                  OnUnavailable decides what happens to traffic of a selected pod to a
+                  destination of this egress while the pod's node has no active port block
+                  for it: Drop (default, fail closed), Hold (queue new flows to the agent
+                  until a block is claimed, drop after the hold timeout) or Allow (fall
+                  through to the CNI, typically masquerade to the node IP).
+                enum:
+                - Drop
+                - Hold
+                - Allow
+                type: string
+              podSelector:
+                description: PodSelector selects the pods to NAT.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              portRange:
+                default:
+                  max: 65535
+                  min: 1024
+                description: PortRange is the range of ports handed out in blocks.
+                properties:
+                  max:
+                    default: 65535
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                  min:
+                    default: 1024
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                required:
+                - max
+                - min
+                type: object
+            required:
+            - egressIPs
+            - podSelector
+            type: object
+            x-kubernetes-validations:
+            - message: portRange.min must be <= portRange.max
+              rule: self.portRange.min <= self.portRange.max
+          status:
+            description: EgressNATStatus defines the observed state of EgressNAT.
+            properties:
+              blocks:
+                description: BlockStatus holds per-family block counts.
+                properties:
+                  ipv4:
+                    description: BlockCount summarizes block usage for one family.
+                    properties:
+                      allocated:
+                        format: int32
+                        type: integer
+                      total:
+                        format: int32
+                        type: integer
+                    required:
+                    - allocated
+                    - total
+                    type: object
+                  ipv6:
+                    description: BlockCount summarizes block usage for one family.
+                    properties:
+                      allocated:
+                        format: int32
+                        type: integer
+                      total:
+                        format: int32
+                        type: integer
+                    required:
+                    - allocated
+                    - total
+                    type: object
+                type: object
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              gatewayNode:
+                description: GatewayNode is the node currently holding the gateway
+                  lease.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
