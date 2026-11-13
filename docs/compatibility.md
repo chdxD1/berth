@@ -35,6 +35,10 @@ group (leak protection, [leak-protection.md](leak-protection.md)).
 | Cilium 1.20.4 A: kube-proxy (`kubeproxy`) | native | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | 144/0 | 2/0 | **372/0/3** | 2040 s |
 | Cilium 1.20.4 B: KPR + `bpf.hostLegacyRouting=true` (`kpr-legacy`), **partial**: `ONLY="matrix dest leak restart"` | native | n/a | 24/0 | n/a | n/a | n/a | n/a | 93/0 | 59/0/3 | 126/0 | 2/0 | **304/0/3** | 1974 s |
 
+The latest kindnet run (`kindnet-full-4`, with announce mode Service, commit `35496ee`) gave the same for
+the builtin groups plus `metrics` 39/0: 411/0/3; the announce mode Service groups are in
+[Announce mode Service](#announce-mode-service).
+
 Cells are PASS/FAIL/XFAIL (XFAIL omitted where 0). All three XFAILs per run
 are the "chain off + Drop" rounds. They are the documented limitation: without
 the CNI chain a pod can send before the agent knows its address, see
@@ -820,7 +824,9 @@ mode (frr-k8s v0.0.25, FRR 10.4.3), kube-vip v1.3.1, an FRR 10.4.3 container as 
 What the groups check (IPv4 and IPv6 throughout):
 
 - **svc-l2** (MetalLB L2, candidates: both workers): Service shape (LoadBalancer, eTP Local, no node
-  ports, dual stack, no selector), EndpointSlices = the eligible nodes, `LoadBalancerAssigned`,
+  ports, dual stack, no selector, label `service.kubernetes.io/service-proxy-name: berth`), no
+  kube-proxy rule or `kube-ipvs0` address for the egress IPs on any node, EndpointSlices = the eligible
+  nodes, `LoadBalancerAssigned`,
   `steeringNodes`; on the steering nodes the fwmark rules in front of the local rule and no proxy entry,
   dummy route or berth-eip for the egress IPs; the control-plane node (not eligible) does not steer;
   tcp/udp/sctp/icmp from pods on all three nodes, each check naming the node that received the reply
@@ -850,35 +856,64 @@ What the groups check (IPv4 and IPv6 throughout):
 
 ### Results
 
-| run | CNI / kube-proxy | svc-l2 | svc-switch | svc-bgp | svc-drop | svc-kubevip | rest of the run |
-|---|---|---|---|---|---|---|---|
-| kindnet full (fresh cluster, all groups) | kindnet, iptables | 80/0 | 22/0 | 103/0 | 6/0 | 71/0 | builtin groups 411/0/3, final 2/0: **693/0/3**, 2961 s |
-@@MORE_RUNS@@
+Final runs, code of commit `35496ee` (with the `service-proxy-name` label), fresh cluster each:
 
-Measured in the kindnet full run:
+| run | CNI / kube-proxy | groups (PASS/FAIL/XFAIL) | total |
+|---|---|---|---|
+| `kindnet-full-4` | kindnet, kube-proxy iptables | all builtin groups 411/0/3 (as before), svc-l2 82/0, svc-switch 22/0, svc-bgp 103/0, svc-drop 6/0, svc-kubevip 71/0, final 2/0 | **695/0/3**, 2726 s |
+| `calico-svc-4` | Calico v3.33.0 (iptables), kube-proxy iptables | svc-l2 82/0, svc-bgp 103/0, svc-drop 6/0, final 2/0 | **193/0** |
+| `cilium-kp-svc-6` | Cilium 1.20.4 with kube-proxy (`kubeproxy`) | svc-l2 82/0, svc-bgp 103/0, svc-drop 6/0, final 2/0 | **193/0** |
+| `cilium-kpr-svc-3` | Cilium 1.20.4 KPR + `bpf.hostLegacyRouting=true` (`kpr-legacy`), no kube-proxy | svc-l2 82/0, svc-bgp 103/0, svc-drop 6/0, final 2/0 | **193/0** |
+| `ipvs-svc-2` | kindnet, kube-proxy **IPVS** | matrix (Builtin) 24/0, svc-l2 82/0, svc-bgp 103/0, svc-drop 6/0, svc-kubevip 71/0, final 2/0 | **288/0** |
+| `nftables-svc-2` | kindnet, kube-proxy **nftables** | matrix (Builtin) 24/0, svc-l2 82/0, svc-bgp 103/0, svc-drop 6/0, final 2/0 | **217/0** |
 
-- **ECMP**: replies of the 24 v4 flows arrived on control-plane 9, berth-worker 2 (the owner: kept
-  locally), berth-worker2 13; v6: 13 / 6 / 5. Packet counters during the v4 flows: `rx` control-plane 45,
-  berth-worker 10, berth-worker2 65; `local` berth-worker 10; `sid_rx` on berth-worker 110 (= 22 steered
-  flows x 5 packets). All 48 flows answered; every flow on exactly one node.
-- **Withdrawal under ECMP**: *label*: the router dropped the node 7.75 s after the label was removed (the
-  node kept steering meanwhile, `--steer-grace`); *frr*: 1.19 s. In both cases all 6 sessions whose
-  replies had arrived on the withdrawn node arrived on other nodes afterwards; all 12 sessions survived
-  with the same world-side port, longest echo gap 0.72 s over the whole group.
-- **L2 failover**: graceful: world's neighbour entry moved after 0.28 s, longest session gap 0.5 s
-  (the old announcer keeps steering during the grace period). Hard (frozen node, link cut): moved after
-  8.56 s (MetalLB memberlist); sessions survived, longest gap 13.99 s (v4: TCP retransmission backoff on
-  top of the 8.6 s), 7.11 s (v6).
-- **MetalLB restart** (speaker + controller, 39.7 s): announcer unchanged, 6 sessions, longest gap 0.5 s.
-- **Mode switch**: Builtin -> Service and back, longest session gap 0.77 s, PortBlocks unchanged (names
+Earlier runs, in order, for the record (all checks of a group are listed in the log; "partial" = not all
+groups):
+
+| run | code | result | what it showed / what changed |
+|---|---|---|---|
+| kindnet builtin only | `3d60de0` | 411/0/3 | builtin unchanged by the new mode |
+| kindnet svc-l2 (REUSE) | dev | 79/1 | harness: endpoint list compared unsorted; **product**: the owning node dispatched packets decapsulated from another node a second time (counted twice; with briefly inconsistent block tables they could bounce between nodes) -> skipped for `iif berth-vrf` |
+| kindnet svc groups (REUSE, several) | dev | various | harness only: `docker pause` alone does not stop a kind node's kernel from forwarding (link now cut too); MetalLB ignores the control-plane node (`exclude-from-external-load-balancers`); merge patch merged the node selectors; FRR next hops for IPv6 are link-local; `ip route get` does not reproduce the router's multipath choice (replaced by counters per flow and a capture per node); **product**: a PortBlock deleted by garbage collection while draining was logged as an agent error |
+| `kindnet-full-1`, `kindnet-full-2` | `8d306ef`, `dcf5620` | 693/0/3 each | |
+| `calico-svc-1` | `8d306ef` | svc-l2 80/0, svc-bgp 103/0, svc-drop 6/0 | |
+| `cilium-kp-svc-1` | `8d306ef` | 185/6 | harness: expected the local rule at priority 0, Cilium moves it to 100 (now: steering rules before the first local rule wherever it is); counters read non-atomically (an IPv6 NUD probe between two reads) |
+| `calico-svc-2`, `cilium-kp-svc-4` | `dcf5620` | 190/1, 189/2 | a node lost its Service-mode dispatch right after it appeared. **Product**: the controller reported an empty ingress list when its Service update failed (conflicts with MetalLB writing the Service), the status flapped to unassigned. Fixed in `35496ee`; not seen in the 7 runs since |
+| `calico-svc-3`, `cilium-kp-svc-5`, `nftables-svc-1` | `dcf5620` + that fix | 191/0, 191/0, matrix 24/0 + 191/0 | |
+| `ipvs-svc-1` | same | matrix 24/0, svc-l2 80/0, svc-bgp 103/0, svc-drop 6/0, svc-kubevip 69/2 | **without the label**: the egress IPs were bound to `kube-ipvs0` on every node, i.e. local everywhere, and steering worked (fwmark rules in front of the local rule). The 2 FAILs: the harness took "address local on a node" as "kube-vip leader", which IPVS made true on every node (now: on the uplink only) |
+| `cilium-kpr-svc-1` (partial, stopped in svc-bgp) | same | svc-l2 matrix: TCP/UDP/SCTP 0/18, ICMP 6/6 | **without the label** Cilium's BPF datapath dropped the return traffic to the egress IP: `drop (Service backend not found) ... bpf_host.c:510` |
+| `cilium-kpr-svc-2` (REUSE of that cluster) | label | svc-l2 82/0, svc-bgp 103/0 | with the label |
+
+Measured in `kindnet-full-4`:
+
+- **ECMP**: replies of the 24 v4 flows arrived on control-plane 9, berth-worker 8 (the owner: kept
+  locally), berth-worker2 7; v6: 8 / 11 / 5. Packet counters during the v4 flows: `rx` control-plane 45,
+  berth-worker 40, berth-worker2 35; `local` berth-worker 40; `sid_rx` on berth-worker 80 (= 16 steered
+  flows x 5 packets). All 48 flows answered; every flow counted on exactly one node and confirmed by the
+  owner's `local` or `sid_rx` counter.
+- **Withdrawal under ECMP**: *label*: the router dropped the node 7.62 s after the label was removed (the
+  node kept steering meanwhile, `--steer-grace`); *frr*: 1.12 s. All sessions whose replies had arrived on
+  the withdrawn node (6 of 12 and 5 of 12) arrived on other nodes afterwards; all 12 sessions survived each
+  time with the same world-side port; longest echo gap over the group 0.70 s.
+- **L2 failover**: graceful: world's neighbour entry moved after 0.31 s, longest session gap 0.5 s (the old
+  announcer keeps steering during the grace period). Hard (node frozen, link cut): moved after 6.51 s
+  (MetalLB memberlist); sessions survived, longest gap 7.12 s. (In `kindnet-full-1` the same test gave
+  8.56 s and a 13.99 s gap for one v4 session: TCP retransmission backoff on top.)
+- **MetalLB restart** (speaker + controller, 40.2 s): announcer unchanged, 6 sessions, longest gap 0.5 s.
+- **Mode switch**: Builtin -> Service and back, longest session gap 0.76 s, PortBlocks unchanged (names
   and UIDs) both ways; the lease was released, the old gateway's proxy entries and berth-eip removed.
 - **kube-vip ARP**: the egress IP was local on the leader and steering worked (replies received there,
-  steered to the other nodes); leader failover 2.5 s, longest gap 0.6 s. BGP: kube-vip followed the
+  steered to the other nodes); leader failover 4.55 s, longest gap 0.51 s. BGP: kube-vip followed the
   endpoints (a node out of the selector lost its route) and did not bind the address.
 - **Unallocated ports**: dropped and counted on whichever node received them (several with ECMP),
-  nothing came back out (0 packets captured).
+  nothing came back out (0 packets captured on the router / world).
+- **Convergence**: a node's dispatch existed 2-5 s after the assignment showed in the status.
 
 ## Known limitations
+
+- **Announce mode Service** needs a load-balancer implementation; with Cilium's own LB IPAM / L2
+  announcements / BGP control plane it was not tried (Cilium as CNI, in every mode tested, with MetalLB).
+  See [announcement.md](announcement.md#limitations).
 
 - **Cilium with eBPF host routing** (the KPR default) is unsupported, see
   above. Use `bpf.hostLegacyRouting=true`. Calico eBPF mode is expected to be

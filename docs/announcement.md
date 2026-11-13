@@ -285,7 +285,30 @@ is elected and announces itself with gratuitous ARP / unsolicited NA. The measur
 
 ## Supported matrix (tested)
 
-@@MATRIX@@
+All PASS/FAIL per group from fresh clusters with the final code (commit `35496ee`); every cell covers
+IPv4 and IPv6 and, for the matrix, TCP, UDP, SCTP and ICMP from pods on all three nodes.
+
+| CNI / kube-proxy | MetalLB L2 (`svc-l2`) | MetalLB BGP + ECMP (`svc-bgp`) | drops (`svc-drop`) | kube-vip ARP + BGP (`svc-kubevip`) | mode switch (`svc-switch`) |
+|---|---|---|---|---|---|
+| kindnet, kube-proxy iptables | 82/0 | 103/0 | 6/0 | 71/0 | 22/0 |
+| kindnet, kube-proxy nftables | 82/0 | 103/0 | 6/0 | not run | not run |
+| kindnet, kube-proxy IPVS | 82/0 | 103/0 | 6/0 | 71/0 | not run |
+| Calico v3.33.0 (iptables) | 82/0 | 103/0 | 6/0 | not run | not run |
+| Cilium 1.20.4 with kube-proxy | 82/0 | 103/0 | 6/0 | not run | not run |
+| Cilium 1.20.4 KPR, `bpf.hostLegacyRouting=true` | 82/0 | 103/0 | 6/0 | not run | not run |
+| Cilium KPR, eBPF host routing (default) | not run: unsupported for berth as a whole (pod traffic bypasses netfilter) | | | | |
+| Cilium LB IPAM / L2 announcements / BGP control plane as the implementation | not tried | | | | |
+
+Notes on the cells:
+
+- Cilium KPR works only because the Service carries `service.kubernetes.io/service-proxy-name`; without
+  it Cilium drops the return traffic (measured, see [kube-proxy and CNIs](#kube-proxy-and-cnis)).
+- kube-vip ARP is the case where the egress IP is a local address on the receiving node (the fwmark rules
+  in front of the local rule make it work). An earlier IPVS run without the label (egress IPs on
+  `kube-ipvs0` everywhere) passed as well.
+- "not run" = not part of the requested matrix for that CNI; nothing indicates it would behave differently
+  (kube-vip and the mode switch do not interact with the CNI beyond what svc-l2 covers), but it was not
+  measured.
 
 Counts per group, run details and the earlier runs: [compatibility.md](compatibility.md#announce-mode-service).
 

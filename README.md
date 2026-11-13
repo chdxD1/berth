@@ -174,7 +174,8 @@ matrix, dynamic allocation, destinations, leak protection, gateway failover, res
 | Cilium, kube-proxy replacement, eBPF host routing (its default) | **does not work** |
 
 Announce mode `Service` was tested with MetalLB 0.16 (layer 2, and BGP with ECMP over three nodes to an
-FRR router) on kindnet, Calico and Cilium with kube-proxy, and with kube-vip 1.3 (ARP and BGP) on kindnet;
+FRR router) on kindnet (kube-proxy iptables, nftables and IPVS), Calico, Cilium with kube-proxy and Cilium
+kube-proxy replacement (`bpf.hostLegacyRouting=true`), and with kube-vip 1.3 (ARP and BGP) on kindnet;
 see [docs/announcement.md](docs/announcement.md#supported-matrix-tested).
 
 Exact versions, counts and required settings are in [docs/compatibility.md](docs/compatibility.md).
