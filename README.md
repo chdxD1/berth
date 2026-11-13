@@ -56,7 +56,7 @@ Applied to Kubernetes:
    (or ICMP echo ids) from its own blocks, and sends the packet straight out. No tunnel, no detour.
 3. **Return traffic is steered, not tracked.** A gateway node attracts the egress IP. For each packet it
    looks at the destination port, finds the block's owner, and forwards the packet to that node over the
-   IPv6 underlay. It keeps no per-connection state.
+   IPv6 underlay. It keeps no per-connection state, so any number of nodes can do this at the same time.
 4. **The owning node reverses the NAT** with its own connection tracking and delivers to the pod.
 
 Blocks are dynamic: a node claims another block when its ports fill up, and drains and releases blocks
@@ -90,6 +90,10 @@ it no longer needs.
 - **Restart-safe**: restarting the agent, the controller, kube-proxy or the CNI does not interrupt
   established connections.
 - **ICMP errors find their way back**, so "connection refused" and path-MTU discovery work.
+- **Two ways to attract the egress IP**: the built-in gateway election (one active gateway per egress, ARP /
+  neighbour discovery on a shared layer 2), or a `LoadBalancer` Service announced by **MetalLB, kube-vip or
+  another load-balancer implementation**. In the Service mode every eligible node steers, so **BGP ECMP**
+  spreads return traffic over several nodes at once. See [docs/announcement.md](docs/announcement.md).
 - **Prometheus metrics and alert rules** for block allocation and usage.
   See [docs/monitoring.md](docs/monitoring.md).
 
@@ -106,6 +110,7 @@ spec:
     matchLabels: {app: web}
   gatewayNodeSelector:
     node-role.kubernetes.io/gateway: ""
+  # announce: {mode: Service}                         # attract via MetalLB / kube-vip instead (docs/announcement.md)
   blockSize: 512
   destinations: ["0.0.0.0/0", "::/0", "10.1.0.0/24"]
   # bypassCIDRs defaults to the RFC 1918, link-local and IPv6 ULA ranges; [] disables it
@@ -140,9 +145,14 @@ external command. To inspect what it programmed, use the node's tools, e.g.
 | **Controller** | Deployment | Validates `EgressNAT` objects, garbage-collects orphaned or invalid blocks, maintains status. |
 | **CNI plugin** (optional) | Chained after the main CNI | Makes pod start wait until the agent has installed that pod's rules. |
 
-- **Gateway election.** Nodes matching `gatewayNodeSelector` compete for a Lease per `EgressNAT`. The
-  holder answers ARP and neighbour discovery for the egress IPs without owning them, and announces a
-  takeover with gratuitous ARP and unsolicited neighbour advertisements.
+- **Gateway election** (announce mode `Builtin`, the default). Nodes matching `gatewayNodeSelector`
+  compete for a Lease per `EgressNAT`. The holder answers ARP and neighbour discovery for the egress IPs
+  without owning them, and announces a takeover with gratuitous ARP and unsolicited neighbour
+  advertisements.
+- **LoadBalancer Service** (announce mode `Service`). The controller creates a `LoadBalancer` Service per
+  `EgressNAT` that requests exactly the egress IPs, with every node of `gatewayNodeSelector` as an endpoint.
+  MetalLB, kube-vip & co. announce the addresses from those nodes (one in layer 2 mode, all of them with BGP);
+  every eligible node steers. Berth announces nothing itself in this mode.
 - **Data path.** Rules live in one nftables table (`inet berth`), updated in place. The node
   decapsulates return traffic with an SRv6 `End.DT46` local SID.
 - **On "SRv6".** The gateway currently encapsulates with an `ip6tnl` device rather than a `seg6`
@@ -170,8 +180,9 @@ Exact versions, counts and required settings are in [docs/compatibility.md](docs
 - **Cilium eBPF host routing and Calico eBPF mode are not supported.** Berth's NAT is netfilter-based,
   and those data paths bypass netfilter for pod traffic.
 - **An IPv6 underlay between nodes is required**, also for IPv4-only egress IPs.
-- **One active gateway per egress**, on a shared layer-2 segment. Several gateways behind BGP ECMP
-  would fit the design but are not built.
+- **Announce mode `Builtin`: one active gateway per egress**, on a shared layer-2 segment. For several
+  receiving nodes (BGP ECMP) or routed networks use announce mode `Service`, which needs a load-balancer
+  implementation (MetalLB, kube-vip, ...). Supported combinations: [docs/announcement.md](docs/announcement.md).
 - **Direct breakout must be allowed**: nodes send packets with the egress IP as source, so the network
   must not filter that (anti-spoofing, port security).
 - **Inbound fragments** other than the first carry no port and cannot be steered.

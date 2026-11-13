@@ -109,7 +109,7 @@ table inet berth {
 	# are not listed and stay with local conntrack
 	chain steer {
 		type filter hook prerouting priority raw; policy accept;
-		ip daddr 172.18.200.1 jump x0_v4
-		ip6 daddr fc00:f853:ccd:e793::c8:1 jump x1_v6
+		ip daddr 172.18.200.1 iifname != "berth-vrf" jump x0_v4
+		ip6 daddr fc00:f853:ccd:e793::c8:1 iifname != "berth-vrf" jump x1_v6
 	}
 }

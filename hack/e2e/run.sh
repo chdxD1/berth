@@ -6,7 +6,8 @@
 #   PREBUILT=1 hack/e2e/run.sh      # build the binary on the host (fast) instead of the Dockerfile
 #   SKIP_BUILD=1 hack/e2e/run.sh    # (with REUSE=1) use the images already loaded in kind
 #   CNI=kindnet|calico|cilium       # CNI to test with, see cni.sh (CILIUM_MODE=kubeproxy|kpr|kpr-legacy)
-#   ONLY="matrix dest restart"      # run only these groups (alloc matrix negative icmperr bulk failover dest leak metrics restart)
+#   ONLY="matrix dest restart"      # run only these groups (alloc matrix negative icmperr bulk failover dest leak metrics restart
+#                                   #   svc-l2 svc-switch svc-bgp svc-drop svc-kubevip; see announce.sh)
 #   CHAIN=auto|native|off           # CNI chain plugin installation (default: native for Cilium, else auto)
 #
 # Groups of checks (PASS/FAIL/XFAIL per check, summary table at the end, exit 1
@@ -23,6 +24,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/cni.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/dest.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/leak.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/metrics.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/announce.sh"
 
 # ================================================================ setup ====
 create_cluster() {
@@ -876,7 +878,7 @@ agent_errors_snapshot() {
   done
 }
 
-ONLY=${ONLY:-alloc matrix negative icmperr bulk failover dest leak metrics restart}
+ONLY=${ONLY:-alloc matrix negative icmperr bulk failover dest leak metrics restart svc-l2 svc-switch svc-bgp svc-drop svc-kubevip}
 want() { [[ " $ONLY " == *" $1 "* ]]; }
 
 # ================================================================= main ====
@@ -908,6 +910,12 @@ main() {
   want leak && phase_leak
   want metrics && phase_metrics
   want restart && phase_restart
+  # announce mode Service (announce.sh, docs/announcement.md)
+  want svc-l2 && phase_svc_l2
+  want svc-switch && phase_svc_switch
+  want svc-bgp && phase_svc_bgp
+  want svc-drop && phase_svc_drop
+  want svc-kubevip && phase_svc_kubevip
   check final "no overlapping blocks at the end" "" no_overlaps
   agent_errors_snapshot
   local errs=${OLD_AGENT_ERRORS:-0} p

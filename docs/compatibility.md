@@ -18,6 +18,7 @@ labelled as such.
 - [Cilium variant B: kube-proxy replacement](#cilium-variant-b-kube-proxy-replacement)
 - [Changes on the berth side](#changes-on-the-berth-side)
 - [Netlink dataplane (no `ip` / `conntrack` binaries)](#netlink-dataplane-no-ip--conntrack-binaries)
+- [Announce mode Service](#announce-mode-service)
 - [Known limitations](#known-limitations)
 
 ## Summary matrix
@@ -250,7 +251,10 @@ Useful switches:
 - `PREBUILT=1` builds the binary on the host, which is faster than the Dockerfile.
 - `REUSE=1` keeps the cluster; the CNI is not reinstalled.
 - `SKIP_BUILD=1` (with `REUSE=1`) reuses the images already loaded into kind.
-- `ONLY="matrix dest restart"` runs only the named groups (`alloc matrix negative icmperr bulk failover dest leak restart`).
+- `ONLY="matrix dest restart"` runs only the named groups (`alloc matrix negative icmperr bulk failover dest leak metrics restart`
+  and the announce mode Service groups `svc-l2 svc-switch svc-bgp svc-drop svc-kubevip`, see
+  [announcement.md](announcement.md) and [below](#announce-mode-service)).
+- `KUBE_PROXY_MODE=iptables|nftables|ipvs` sets kube-proxy's mode in the kind cluster (default: iptables).
 - `CHAIN=auto|native|off` sets how the CNI chain plugin is installed. The default is `native` for Cilium (`cni.configMap`) and `auto` otherwise; see [cni-chaining.md](cni-chaining.md).
 - `CILIUM_EXTRA="--set k=v"` passes extra `cilium install` settings.
 - `CALICO_VERSION` / `CILIUM_VERSION` override the pinned versions.

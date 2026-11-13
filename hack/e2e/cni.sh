@@ -50,8 +50,13 @@ cilium_cni_cm_apply() { # with|without
   kc -n kube-system create configmap "$CILIUM_CNI_CM" --from-literal=cni-config="$(cilium_cni_conf "$1")" --dry-run=client -o yaml | kc apply -f - >/dev/null
 }
 
+# KUBE_PROXY_MODE=iptables|nftables|ipvs: kube-proxy's mode (default: kind's,
+# iptables); not with Cilium kube-proxy replacement
+KUBE_PROXY_MODE=${KUBE_PROXY_MODE:-}
+
 # kind cluster networking stanza additions for the CNI
 kind_networking_extra() {
+  [ -n "$KUBE_PROXY_MODE" ] && echo "  kubeProxyMode: $KUBE_PROXY_MODE"
   case "$CNI" in
     kindnet) echo "  disableDefaultCNI: false" ;;
     calico) echo "  disableDefaultCNI: true" ;;

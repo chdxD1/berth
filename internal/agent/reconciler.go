@@ -823,6 +823,11 @@ func (r *Reconciler) setState(ctx context.Context, b *egressv1.PortBlock, state 
 	}
 	if err := r.Status().Patch(ctx, b, patch); err != nil {
 		b.Status = orig.Status // not written: decide with what the API has
+		if apierrors.IsNotFound(err) {
+			// deleted meanwhile (garbage collection of a deleted EgressNAT,
+			// the controller): nothing left to drain
+			return nil
+		}
 		return err
 	}
 	r.ov.updated(*b, now)

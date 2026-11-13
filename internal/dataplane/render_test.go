@@ -443,7 +443,7 @@ func TestServiceModeSteersWithoutAttracting(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"9216-9279 : jump x0_v4_own", "1024-1087 : jump to_n149", `counter name "unsteered_v4_web" drop`,
-		`ip daddr 172.18.200.1 jump x0_v4`, `ip6 daddr fc00:f853:ccd:e793::c8:1 jump x1_v6`, "fib daddr type local accept",
+		`ip daddr 172.18.200.1 iifname != "berth-vrf" jump x0_v4`, `ip6 daddr fc00:f853:ccd:e793::c8:1 iifname != "berth-vrf" jump x1_v6`, "fib daddr type local accept",
 		`ip daddr 172.18.200.1 ct state { new, invalid } counter name "unsteered_v4_web" drop`} {
 		if !strings.Contains(d.NFT, want) {
 			t.Errorf("missing %q in\n%s", want, d.NFT)

@@ -28,6 +28,7 @@ import (
 // that the pure model builds on every platform.
 const (
 	nftMetaMark    = 3  // NFT_META_MARK
+	nftMetaIifname = 6  // NFT_META_IIFNAME
 	nftMetaNfproto = 15 // NFT_META_NFPROTO
 	nftMetaL4proto = 16 // NFT_META_L4PROTO
 
@@ -193,7 +194,7 @@ type nftExpr struct {
 	NumgenOf uint32      // numgen offset
 }
 
-var metaKeyNames = map[uint32]string{nftMetaMark: "mark", nftMetaNfproto: "nfproto", nftMetaL4proto: "l4proto"}
+var metaKeyNames = map[uint32]string{nftMetaMark: "mark", nftMetaNfproto: "nfproto", nftMetaL4proto: "l4proto", nftMetaIifname: "iifname"}
 
 func metaKeyName(k uint32) string {
 	if n, ok := metaKeyNames[k]; ok {
@@ -820,6 +821,13 @@ func xMarkSet(and, or uint32) []nftExpr {
 		{Op: "bitwise", Reg: nftReg1, Dreg: nftReg1, Len: 4, Data: hostU32(and), Xor: hostU32(or)},
 		{Op: "metaset", Key: nftMetaMark, Reg: nftReg1},
 	}
+}
+
+// xIifnameNot is `iifname != "NAME"` (the name padded to IFNAMSIZ).
+func xIifnameNot(name string) []nftExpr {
+	b := make([]byte, 16)
+	copy(b, name)
+	return []nftExpr{xMeta(nftMetaIifname), xCmp(nftCmpNeq, b)}
 }
 
 // xFibDaddrLocal is `fib daddr type local`.

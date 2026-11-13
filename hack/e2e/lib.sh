@@ -132,19 +132,21 @@ discover_addresses() {
   # world; EIP of the base egress; secondary world addresses WA/WB/WC (tell
   # destinations apart, group "dest"); EIPs of the two "dest" egresses;
   # WL: a world address used only by group "leak"; LEIP: its egresses' IPs
-  read -r WORLD4 EIP4 WA4 WB4 WC4 DEIPA4 DEIPB4 WL4 LEIP4 < <(python3 - "$net4" <<'EOF'
+  # SEIP: announce mode Service, layer 2 (MetalLB); KEIP: kube-vip ARP;
+  # ROUTER_K: the FRR router of the BGP groups on the kind network
+  read -r WORLD4 EIP4 WA4 WB4 WC4 DEIPA4 DEIPB4 WL4 LEIP4 SEIP4 KEIP4 ROUTER_K4 < <(python3 - "$net4" <<'EOF'
 import ipaddress,sys
-n=ipaddress.ip_network(sys.argv[1]); print(*[n[-i] for i in (11, 21, 12, 13, 14, 22, 23, 15, 24)])
+n=ipaddress.ip_network(sys.argv[1]); print(*[n[-i] for i in (11, 21, 12, 13, 14, 22, 23, 15, 24, 25, 26, 30)])
 EOF
 )
-  read -r WORLD6 EIP6 WA6 WB6 WC6 DEIPA6 DEIPB6 WL6 LEIP6 < <(python3 - "$net6" <<'EOF'
+  read -r WORLD6 EIP6 WA6 WB6 WC6 DEIPA6 DEIPB6 WL6 LEIP6 SEIP6 KEIP6 ROUTER_K6 < <(python3 - "$net6" <<'EOF'
 import ipaddress,sys
-n=ipaddress.ip_network(sys.argv[1]); print(*[n[-i] for i in (11, 21, 12, 13, 14, 22, 23, 15, 24)])
+n=ipaddress.ip_network(sys.argv[1]); print(*[n[-i] for i in (11, 21, 12, 13, 14, 22, 23, 15, 24, 25, 26, 30)])
 EOF
 )
   local used
   used=$(d network inspect kind -f '{{range .Containers}}{{.IPv4Address}} {{.IPv6Address}} {{end}}')
-  for a in "$EIP4" "$EIP6" "$WA4" "$WB4" "$WC4" "$DEIPA4" "$DEIPB4" "$WA6" "$WB6" "$WC6" "$DEIPA6" "$DEIPB6" "$WL4" "$WL6" "$LEIP4" "$LEIP6"; do
+  for a in "$EIP4" "$EIP6" "$WA4" "$WB4" "$WC4" "$DEIPA4" "$DEIPB4" "$WA6" "$WB6" "$WC6" "$DEIPA6" "$DEIPB6" "$WL4" "$WL6" "$LEIP4" "$LEIP6" "$SEIP4" "$SEIP6" "$KEIP4" "$KEIP6"; do
     [[ " $used " == *" $a/"* ]] && die "chosen egress IP $a is in use on the kind network"
   done
   KIND_NET4=$net4; KIND_NET6=$net6

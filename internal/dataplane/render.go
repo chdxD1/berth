@@ -1063,8 +1063,12 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 			body.f(2, "%s", r.Text)
 		}
 		body.f(1, "}")
-		rules = append(rules, nftRule{Text: fmt.Sprintf("%s daddr %s jump %s", ipKw, eip, pfx),
-			Exprs: slices.Concat(daddr, []nftExpr{xVerdict(nftJump, pfx)})})
+		// packets decapsulated here (iif berth-vrf) were dispatched by the
+		// node that received them; dispatching them again would count them
+		// twice and, with block tables briefly out of sync between nodes,
+		// could bounce them between nodes
+		rules = append(rules, nftRule{Text: fmt.Sprintf("%s daddr %s iifname != \"%s\" jump %s", ipKw, eip, VRFDev, pfx),
+			Exprs: slices.Concat(daddr, xIifnameNot(VRFDev), []nftExpr{xVerdict(nftJump, pfx)})})
 	}
 	body.f(1, "# gateway: stateless steering before conntrack; blocks owned by this node")
 	body.f(1, "# are not listed and stay with local conntrack")
