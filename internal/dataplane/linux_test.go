@@ -13,25 +13,24 @@ import (
 	"time"
 )
 
-// fakeSystem is the fake host: System (nft outputs, sysctls) and Netlink
-// (links, owned objects). It answers list calls from its state and records
-// every change (nft commands, sysctl writes and netlink operations, the
-// latter rendered as their iproute2 equivalent) in one ordered log.
+// fakeSystem is the fake host: System (sysctls), Netlink (links, owned
+// objects) and NFT (an in-memory table, nftSim). It answers list calls from
+// its state and records every change (sysctl writes, netlink operations
+// rendered as their iproute2 equivalent, nft operations) in one ordered log.
 type fakeSystem struct {
-	outputs map[string]string // "nft -s list table inet berth" -> listing
-	scratch map[string]string // RunScratch commands joined with " && " -> output
-	fail    map[string]error  // command prefix -> error
-	cmds    []string
-	stdin   []string
-	sysctl  map[string]string
-	links   []LinkFact
-	defDev  map[int]string
-	owned   map[int]Current
+	nft    *nftSim
+	fail   map[string]error // command prefix -> error
+	cmds   []string
+	sysctl map[string]string
+	links  []LinkFact
+	defDev map[int]string
+	owned  map[int]Current
 }
 
 func newFakeSystem() *fakeSystem {
-	return &fakeSystem{outputs: map[string]string{}, scratch: map[string]string{}, fail: map[string]error{}, sysctl: map[string]string{},
-		defDev: map[int]string{}, owned: map[int]Current{}}
+	f := &fakeSystem{fail: map[string]error{}, sysctl: map[string]string{}, defDev: map[int]string{}, owned: map[int]Current{}}
+	f.nft = &nftSim{log: &f.cmds}
+	return f
 }
 
 func (f *fakeSystem) failed(c string) error {
@@ -41,37 +40,6 @@ func (f *fakeSystem) failed(c string) error {
 		}
 	}
 	return nil
-}
-
-func (f *fakeSystem) Run(_ context.Context, stdin, name string, args ...string) (string, error) {
-	c := strings.Join(append([]string{name}, args...), " ")
-	if err := f.failed(c); err != nil {
-		f.cmds = append(f.cmds, c)
-		return "", err
-	}
-	if out, ok := f.outputs[c]; ok {
-		return out, nil
-	}
-	if strings.HasPrefix(c, "nft -s list") || strings.HasPrefix(c, "nft -j list") {
-		return "", errors.New("Error: No such file or directory")
-	}
-	f.cmds = append(f.cmds, c)
-	if stdin != "" {
-		f.stdin = append(f.stdin, stdin)
-	}
-	return "", nil
-}
-
-func (f *fakeSystem) RunScratch(_ context.Context, cmds ...ScratchCmd) (string, error) {
-	var parts []string
-	for _, c := range cmds {
-		parts = append(parts, c.String())
-	}
-	k := strings.Join(parts, " && ")
-	if err := f.failed(k); err != nil {
-		return "", err
-	}
-	return f.scratch[k], nil
 }
 
 func (f *fakeSystem) ReadSysctl(p string) (string, error) {
@@ -155,7 +123,7 @@ func newTestLinux() (*Linux, *fakeSystem, *fakeAnnouncer) {
 	fs.defDev[4], fs.defDev[6] = "eth0", "eth0"
 	an := &fakeAnnouncer{}
 	l, _ := NewLinuxWithOptions(DefaultOptions())
-	l.Sys, l.NL, l.CT, l.Announce = fs, fs, &fakeCT{}, an
+	l.Sys, l.NFT, l.NL, l.CT, l.Announce = fs, fs.nft, fs, &fakeCT{}, an
 	return l, fs, an
 }
 
@@ -257,7 +225,9 @@ func TestApplyFreshGatewaySource(t *testing.T) {
 		"ip -6 rule add pref 100 fwmark 0xd4/0xff lookup 21460 protocol 83",
 		"ip -4 neigh add proxy 172.18.200.1 dev eth0 protocol 83",
 		"ip -6 neigh add proxy fc00:f853:ccd:e793::c8:1 dev eth0 protocol 83",
-		"nft -f -",
+		"nft add table inet berth",
+		"nft add chain inet berth steer { type filter hook 0 priority -300 policy 1 }",
+		"nft add rule inet berth e0_v4 meta l4proto { tcp, udp, sctp, icmp } snat ip to 172.18.200.1:9216-9279",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
@@ -266,11 +236,12 @@ func TestApplyFreshGatewaySource(t *testing.T) {
 	// Links come before sysctls (per-device keys), which come before routes; nft after the ip objects.
 	idx := func(s string) int { return strings.Index(got, s) }
 	if !(idx("ip link add berth-vrf") < idx("sysctl net/ipv4/conf/berth-vrf/rp_filter=2") &&
-		idx("sysctl net/vrf/strict_mode=1") < idx("End.DT46") && idx("neigh add proxy") < idx("nft -f -")) {
+		idx("sysctl net/vrf/strict_mode=1") < idx("End.DT46") && idx("neigh add proxy") < idx("nft add table")) {
 		t.Fatalf("order:\n%s", got)
 	}
-	if len(fs.stdin) != 1 || fs.stdin[0] != render(t, stateGatewaySource()).NFT {
-		t.Fatal("nft script")
+	// one transaction, and the table now is exactly the rendered one
+	if fs.nft.applied != 1 || len(planNFT(render(t, stateGatewaySource()).Table, fs.nft.live)) != 0 {
+		t.Fatalf("nft: %d transactions, remaining diff:\n%s", fs.nft.applied, opStrings(planNFT(render(t, stateGatewaySource()).Table, fs.nft.live)))
 	}
 	if strings.Join(an.got, ",") != "eth0 172.18.200.1,eth0 fc00:f853:ccd:e793::c8:1" {
 		t.Fatalf("announcements %v", an.got)
@@ -278,7 +249,7 @@ func TestApplyFreshGatewaySource(t *testing.T) {
 }
 
 // existingFor makes the fake report the objects of d as already present.
-func existingFor(fs *fakeSystem, d Desired, nftListing string) {
+func existingFor(fs *fakeSystem, d Desired) {
 	fs.links = baseLinks()
 	for _, l := range d.Links {
 		mtu := l.MTU
@@ -311,19 +282,32 @@ func existingFor(fs *fakeSystem, d Desired, nftListing string) {
 		}
 		fs.owned[fam] = c
 	}
-	fs.outputs["nft -s list table inet berth"] = nftListing
+	fs.nft.live = nil
+	if d.Table != nil {
+		if err := (&nftSim{}).applyTo(&fs.nft.live, planNFT(d.Table, nil)); err != nil {
+			panic(err)
+		}
+	}
+}
+
+// applyTo applies ops to *t without logging (test setup).
+func (s *nftSim) applyTo(t **nftTable, ops []nftOp) error {
+	sim := &nftSim{live: *t}
+	if err := sim.Apply(context.Background(), ops); err != nil {
+		return err
+	}
+	*t = sim.live
+	return nil
 }
 
 func TestApplyIsIdempotentAndKeepsTable(t *testing.T) {
 	l, fs, an := newTestLinux()
 	s := stateGatewaySource()
 	d := render(t, s)
-	existingFor(fs, d, "LISTING")
+	existingFor(fs, d)
 	for _, p := range d.Sysctls {
 		fs.sysctl[p.Path] = p.Value
 	}
-	// Pretend the previous Apply loaded this exact script.
-	l.lastNFT, l.lastList = d.NFT, "LISTING"
 	if err := l.Apply(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
@@ -332,53 +316,86 @@ func TestApplyIsIdempotentAndKeepsTable(t *testing.T) {
 			t.Errorf("unexpected command on converged host: %s", c)
 		}
 	}
+	if fs.nft.applied != 0 {
+		t.Fatal("no nft transaction expected when the live table equals the desired one")
+	}
 	if len(an.got) != 0 {
 		t.Fatalf("no announcement expected: %v", an.got)
 	}
-	// Drift of the kernel table triggers a reload.
+	// Drift of the kernel table (a stray element, a missing rule) is repaired
+	// in place by the next Apply: the stray set is refilled, the chain
+	// rewritten, nothing else.
 	fs.cmds = nil
-	fs.outputs["nft -s list table inet berth"] = "SOMETHING ELSE"
+	pods, _ := fs.nft.live.set("g0_v4_pods")
+	pods.Elems = append(pods.Elems, nftElem{Key: addrBytes(a("10.244.9.9"))})
+	st, _ := fs.nft.live.chain("steer")
+	st.Rules = st.Rules[1:]
 	if err := l.Apply(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(fs.cmds, "\n"), "nft -f -") {
-		t.Fatal("drift not repaired")
+	var nftCmds []string
+	for _, c := range fs.cmds {
+		if strings.HasPrefix(c, "nft ") {
+			nftCmds = append(nftCmds, c)
+		}
+	}
+	got := strings.Join(nftCmds, "\n")
+	for _, want := range []string{"nft flush set inet berth g0_v4_pods", "nft add element inet berth g0_v4_pods (1 elements)", "nft flush chain inet berth steer"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "chain inet berth postrouting") || strings.Contains(got, "delete") || strings.Contains(got, "add table") || strings.Contains(got, "add counter") {
+		t.Errorf("drift repair must only touch the drifted objects:\n%s", got)
+	}
+	if len(planNFT(d.Table, fs.nft.live)) != 0 || fs.nft.hookChanges != 0 {
+		t.Fatalf("not converged (hook changes %d)", fs.nft.hookChanges)
 	}
 }
 
-// A restarted agent (no lastNFT) adopts an identical existing table instead of
-// reloading it (counters survive), and replaces a different one.
+// A restarted agent (new Linux, nothing remembered) adopts an identical
+// existing table without any transaction (counters survive), and updates a
+// different one in place; only a failing in-place update falls back to
+// replacing the table.
 func TestApplyAdoptsIdenticalTableAfterRestart(t *testing.T) {
 	st := stateGatewaySource()
-	adopt := "nft -f - && nft -s list table inet berth"
 	for _, tc := range []struct {
-		name, canon string
-		reload      bool
-	}{{"identical", "LISTING", false}, {"different", "OTHER", true}, {"probe failed", "", true}} {
+		name    string
+		mutate  func(*nftTable)
+		fail    bool
+		applied int
+		replace bool
+	}{
+		{"identical", func(*nftTable) {}, false, 0, false},
+		{"different", func(t *nftTable) { t.Counters = append(t.Counters, "drop_v4_gone") }, false, 1, false},
+		{"in-place fails", func(t *nftTable) { t.Counters = append(t.Counters, "drop_v4_gone") }, true, 1, true},
+	} {
 		l, fs, _ := newTestLinux()
 		d := render(t, st)
-		existingFor(fs, d, "LISTING")
-		if tc.canon != "" {
-			fs.scratch[adopt] = tc.canon
-		} else {
-			fs.fail[adopt] = errors.New("unshare: operation not permitted")
+		existingFor(fs, d)
+		tc.mutate(fs.nft.live)
+		if tc.fail {
+			fs.nft.fail = errors.New("netlink: EBUSY")
 		}
 		if err := l.Apply(context.Background(), st); err != nil {
 			t.Fatal(tc.name, err)
 		}
-		reloaded := strings.Contains(strings.Join(fs.cmds, "\n"), "nft -f -")
-		if reloaded != tc.reload {
-			t.Fatalf("%s: reloaded=%v, cmds:\n%s", tc.name, reloaded, strings.Join(fs.cmds, "\n"))
+		got := strings.Join(fs.cmds, "\n")
+		if fs.nft.applied != tc.applied || strings.Contains(got, "nft delete table") != tc.replace {
+			t.Fatalf("%s: %d transactions, cmds:\n%s", tc.name, fs.nft.applied, got)
 		}
-		if !tc.reload && l.lastNFT != d.NFT {
-			t.Fatalf("%s: adopted table not remembered", tc.name)
+		if len(planNFT(d.Table, fs.nft.live)) != 0 {
+			t.Fatalf("%s: not converged", tc.name)
+		}
+		if !tc.replace && fs.nft.hookChanges != 0 {
+			t.Fatalf("%s: base chains re-registered", tc.name)
 		}
 	}
 }
 
 func TestApplyRemovesStaleGatewayState(t *testing.T) {
 	l, fs, _ := newTestLinux()
-	existingFor(fs, render(t, stateGatewaySource()), "LISTING")
+	existingFor(fs, render(t, stateGatewaySource()))
 	// The node lost the gateway role; it keeps its own block.
 	s := stateGatewaySource()
 	for i := range s.Egresses[0].Families {
@@ -399,11 +416,16 @@ func TestApplyRemovesStaleGatewayState(t *testing.T) {
 		"ip -4 route del 172.18.200.1/32 table 254 proto 83",
 		"ip link del berth-eip",
 		"ip link del berth-tnl",
-		"nft -f -",
+		"nft flush chain inet berth steer",
+		"nft delete set inet berth s0_v4_l4",
+		"nft delete chain inet berth to_n149",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
 		}
+	}
+	if fs.nft.hookChanges != 0 || strings.Contains(got, "nft delete chain inet berth steer") || strings.Contains(got, "nft delete table") {
+		t.Errorf("base chains / the table must stay:\n%s", got)
 	}
 	for _, keep := range []string{"del berth-vrf", "End.DT46 vrftable 4600 dev berth-vrf table 254 proto 83\nip -4 route del", "rule del pref 900"} {
 		if strings.Contains(got, keep) {
@@ -418,7 +440,7 @@ func TestApplyRemovesStaleGatewayState(t *testing.T) {
 
 func TestApplyEmptyDeletesTable(t *testing.T) {
 	l, fs, _ := newTestLinux()
-	existingFor(fs, render(t, stateSource()), "LISTING")
+	existingFor(fs, render(t, stateSource()))
 	if err := l.Apply(context.Background(), State{NodeName: "w1", LocalSID: sidW1}); err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +456,7 @@ func TestApplyEmptyDeletesTable(t *testing.T) {
 func TestApplyRecreatesWrongLink(t *testing.T) {
 	d := render(t, stateSource())
 	_, fs, _ := newTestLinux()
-	existingFor(fs, d, "")
+	existingFor(fs, d)
 	links := slices.Clone(fs.links)
 	for i := range links {
 		if links[i].Name == VRFDev {
@@ -453,7 +475,7 @@ func TestApplyRecreatesWrongLink(t *testing.T) {
 
 func TestCleanup(t *testing.T) {
 	l, fs, _ := newTestLinux()
-	existingFor(fs, render(t, stateGatewaySource()), "LISTING")
+	existingFor(fs, render(t, stateGatewaySource()))
 	fs.fail["ip -6 route del fd5e:6e61:74::242:ac12:4/128"] = errors.New("no such process")
 	if err := l.Cleanup(context.Background()); err != nil {
 		t.Fatal(err)
@@ -476,11 +498,15 @@ func TestCleanup(t *testing.T) {
 //	sudo ip netns add srv6t && sudo BERTH_NETNS_TEST=1 ip netns exec srv6t ./dataplane.test -test.run NetnsIntegration -test.v
 //
 // Besides convergence and cleanup it checks that every object created over
-// netlink reads back (netlink decode) exactly as rendered, and that iproute2
-// shows the same objects.
+// netlink reads back (netlink decode) exactly as rendered, that iproute2
+// shows the same objects, and that the table is only ever updated in place
+// (same table and base chain handles in `nft -a list`, test-only use of nft).
 func TestNetnsIntegration(t *testing.T) {
 	if os.Getenv("BERTH_NETNS_TEST") != "1" || os.Geteuid() != 0 {
 		t.Skip("set BERTH_NETNS_TEST=1 and run as root in a scratch netns")
+	}
+	if _, err := exec.LookPath("nft"); err != nil {
+		t.Skip("nft (test oracle) not installed")
 	}
 	sh := func(c string) string {
 		out, err := exec.Command("sh", "-c", c).CombinedOutput()
@@ -492,17 +518,6 @@ func TestNetnsIntegration(t *testing.T) {
 	sh("ip link add eth0 type dummy 2>/dev/null; ip link set lo up; ip link set eth0 up; ip addr replace 172.18.0.4/16 dev eth0; ip -6 addr replace fc00:f853:ccd:e793::4/64 dev eth0 nodad;" +
 		"ip route replace default via 172.18.0.1; ip -6 route replace default via fc00:f853:ccd:e793::1")
 	ctx := context.Background()
-	// RunScratch (the adoption probe) runs in a fresh netns, never in ours,
-	// and leaves the calling goroutine's netns alone
-	self := func() string { s, _ := os.Readlink("/proc/thread-self/ns/net"); return s }
-	mine := self()
-	for i := 0; i < 2; i++ {
-		ns, err := ExecSystem{}.RunScratch(ctx, ScratchCmd{Args: []string{"readlink", "/proc/self/ns/net"}},
-			ScratchCmd{Args: []string{"readlink", "/proc/self/ns/net"}})
-		if err != nil || strings.TrimSpace(ns) == "" || strings.TrimSpace(ns) == mine || self() != mine {
-			t.Fatalf("scratch netns %q (ours %q, now %q): %v", ns, mine, self(), err)
-		}
-	}
 	l, err := NewLinuxWithOptions(DefaultOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -511,28 +526,44 @@ func TestNetnsIntegration(t *testing.T) {
 	if f, err := l.Facts(ctx); err != nil || f.DefaultDev4 != "eth0" || f.DefaultDev6 != "eth0" {
 		t.Fatalf("facts %+v %v", f, err)
 	}
+	// handles of the table and its base chains: an in-place update keeps them
+	handles := func() string {
+		var hs []string
+		for _, line := range strings.Split(sh("nft -a list table inet berth"), "\n") {
+			if strings.HasPrefix(line, "table ") || (strings.Contains(line, "chain ") && slices.ContainsFunc([]string{"sid_watch", "guard", "postrouting", "steer"}, func(c string) bool { return strings.Contains(line, "chain "+c+" ") })) {
+				hs = append(hs, strings.TrimSpace(line))
+			}
+		}
+		return strings.Join(hs, "|")
+	}
 	handle := ""
 	for i, s := range []State{stateGatewaySource(), stateMultiBlock(), stateUnavailable(), stateDestinations(), stateGateway(), stateUnavailable(), stateGatewaySource()} {
 		if err := l.Apply(ctx, s); err != nil {
 			t.Fatalf("apply %d: %v", i, err)
 		}
-		// in place: the table (and its base chains' hooks) is never re-created
-		h := strings.SplitN(sh("nft -a list table inet berth | head -1"), "\n", 2)[0]
+		// in place: the table and its base chains (hooks) are never re-created
+		h := handles()
 		if handle == "" {
 			handle = h
 		} else if h != handle {
-			t.Fatalf("apply %d re-created the table: %q -> %q", i, handle, h)
+			t.Fatalf("apply %d re-created the table or a base chain: %q -> %q", i, handle, h)
 		}
-		if want := render(t, s).NFT; !strings.Contains(sh("nft -s list table inet berth"), "chain guard {") || want == "" {
-			t.Fatalf("apply %d: no guard chain", i)
+		if strings.Count(h, "|") != 4 {
+			t.Fatalf("apply %d: want the table and 4 base chains, got %q", i, h)
 		}
-		cmp := exec.Command("unshare", "--net", "--", "sh", "-c", "nft -f - && nft -s list table inet berth")
-		cmp.Stdin = strings.NewReader(render(t, s).NFT)
-		fresh, err := cmp.Output()
-		if err != nil {
+		// the in-place result equals a fresh load of the same model
+		var fresh string
+		if err := runInScratchNetns(func() error {
+			if err := newNFTNetlink().Apply(ctx, planNFT(render(t, s).Table, nil)); err != nil {
+				return err
+			}
+			out, err := exec.Command("nft", "-s", "list", "table", "inet", "berth").Output()
+			fresh = string(out)
+			return err
+		}); err != nil {
 			t.Fatalf("fresh load %d: %v", i, err)
 		}
-		if got := sh("nft -s list table inet berth"); canonicalListing(got) != canonicalListing(string(fresh)) {
+		if got := sh("nft -s list table inet berth"); canonicalListing(got) != canonicalListing(fresh) {
 			t.Fatalf("apply %d: in-place result differs from a fresh load:\n%s\n---\n%s", i, got, fresh)
 		}
 		// netlink round trip: what the kernel reports is exactly what was rendered
@@ -543,6 +574,13 @@ func TestNetnsIntegration(t *testing.T) {
 		d, err := Render(Normalize(s), l.Opt, facts)
 		if err != nil {
 			t.Fatal(err)
+		}
+		live, err := l.NFT.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ops := planNFT(d.Table, live); len(ops) != 0 {
+			t.Fatalf("apply %d: table read back differs:\n%s", i, opStrings(ops))
 		}
 		cur, err := l.Current(ctx)
 		if err != nil {
@@ -569,19 +607,19 @@ func TestNetnsIntegration(t *testing.T) {
 			}
 		}
 		// A second Apply must find nothing to change but route replaces.
-		rec := &recorder{System: l.Sys, Netlink: l.NL}
-		l.Sys, l.NL = rec, rec
+		rec := &recorder{System: l.Sys, Netlink: l.NL, NFT: l.NFT}
+		l.Sys, l.NL, l.NFT = rec, rec, rec
 		if err := l.Apply(ctx, s); err != nil {
 			t.Fatalf("re-apply: %v", err)
 		}
-		l.Sys, l.NL = rec.System, rec.Netlink
+		l.Sys, l.NL, l.NFT = rec.System, rec.Netlink, rec.NFT
 		for _, c := range rec.changes {
 			if !strings.Contains(c, "route replace") {
 				t.Errorf("not converged, re-apply ran: %s", c)
 			}
 		}
 		// drift (a stray element) must be repaired by the next in-place update
-		sh("nft add element inet berth g0_v4_pods '{ 10.244.9.9 }' 2>/dev/null; true")
+		_ = l.NFT.Apply(ctx, []nftOp{{Kind: opAddElems, Name: "g0_v4_pods", Set: &nftSet{KeyType: nftTypeIPv4Addr, KeyLen: 4, Elems: []nftElem{{Key: addrBytes(a("10.244.9.9"))}}}}})
 	}
 	out := sh("ip -6 route show proto 83; ip route show table all proto 83; ip -6 route show table all proto 83; ip rule show; ip -6 rule show; ip neigh show proxy; ip -6 neigh show proxy; ip -d link show berth-tnl; ip -d link show berth-vrf; ip addr show berth-vrf; nft list table inet berth")
 	for _, want := range []string{"End.DT46 vrftable 4600 dev berth-vrf", "fwmark 0xd4/0xff lookup 21460 proto 83", "iif berth-vrf lookup main proto 83",
@@ -595,16 +633,16 @@ func TestNetnsIntegration(t *testing.T) {
 	if strings.Contains(out, "brd 127.255.255.255") {
 		t.Errorf("the VRF address must not get a broadcast address (iproute2 parity):\n%s", out)
 	}
-	// An agent restart (new process, no lastNFT) adopts the identical table:
-	// the scratch netns probe must work and nothing is reloaded. (The loop
-	// left a stray element behind; converge first.)
+	// An agent restart (new process, nothing remembered) adopts the identical
+	// table: no transaction at all. (The loop left a stray element behind;
+	// converge first.)
 	if err := l.Apply(ctx, stateGatewaySource()); err != nil {
 		t.Fatal(err)
 	}
 	l2, _ := NewLinuxWithOptions(DefaultOptions())
 	l2.Announce = &fakeAnnouncer{}
-	rec := &recorder{System: l2.Sys, Netlink: l2.NL}
-	l2.Sys, l2.NL = rec, rec
+	rec := &recorder{System: l2.Sys, Netlink: l2.NL, NFT: l2.NFT}
+	l2.Sys, l2.NL, l2.NFT = rec, rec, rec
 	if err := l2.Apply(ctx, stateGatewaySource()); err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +651,7 @@ func TestNetnsIntegration(t *testing.T) {
 			t.Errorf("restart did not adopt the converged state, ran: %s", c)
 		}
 	}
-	if l2.lastNFT == "" || strings.SplitN(sh("nft -a list table inet berth | head -1"), "\n", 2)[0] != handle {
+	if handles() != handle {
 		t.Fatal("restart did not adopt the table")
 	}
 	if err := l.Cleanup(ctx); err != nil {
@@ -646,15 +684,15 @@ func sortedStrings[T any](xs []T, f func(T) string) string {
 type recorder struct {
 	System
 	Netlink
+	NFT
 	changes []string
 }
 
-func (r *recorder) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
-	c := strings.Join(append([]string{name}, args...), " ")
-	if !strings.Contains(c, "-s list") && !strings.Contains(c, "-j list") {
-		r.changes = append(r.changes, c)
+func (r *recorder) Apply(ctx context.Context, ops []nftOp) error {
+	for _, op := range ops {
+		r.changes = append(r.changes, "nft "+op.String())
 	}
-	return r.System.Run(ctx, stdin, name, args...)
+	return r.NFT.Apply(ctx, ops)
 }
 
 func (r *recorder) WriteSysctl(p, v string) error {

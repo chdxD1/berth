@@ -1,21 +1,19 @@
 package dataplane
 
 // The Linux dataplane: a thin execution layer around the pure Render /
-// MakePlan functions. Devices, routes, rules and proxy neighbour entries are
-// programmed over rtnetlink (Netlink), conntrack is read and cleaned over
-// ctnetlink (Conntrack), sysctls are written under /proc/sys. The only
-// external binary is nft (System.Run): the table is loaded with `nft -f` as
-// one atomic transaction. All host access goes through these interfaces so
-// tests can fake it.
+// MakePlan / planNFT functions. The nftables table is read and updated over
+// nfnetlink (NFT, one atomic batch per update), devices, routes, rules and
+// proxy neighbour entries are programmed over rtnetlink (Netlink), conntrack
+// is read and cleaned over ctnetlink (Conntrack), sysctls are written under
+// /proc/sys. No external binary is executed. All host access goes through
+// these interfaces so tests can fake it.
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,25 +22,22 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// System is the nft and sysctl access of the Linux dataplane.
+// System is the sysctl access of the Linux dataplane.
 type System interface {
-	// Run executes name with args, feeding stdin, and returns stdout. A non-zero
-	// exit returns an error that includes stderr.
-	Run(ctx context.Context, stdin string, name string, args ...string) (string, error)
-	// RunScratch runs the commands one after another in a new, empty network
-	// namespace and returns the stdout of the last one.
-	RunScratch(ctx context.Context, cmds ...ScratchCmd) (string, error)
 	ReadSysctl(path string) (string, error)
 	WriteSysctl(path, value string) error
 }
 
-// ScratchCmd is one command of System.RunScratch.
-type ScratchCmd struct {
-	Stdin string
-	Args  []string // Args[0] is the binary
+// NFT is the nftables access of the Linux dataplane: the agent's table read
+// back into the model, and updates applied as one transaction.
+type NFT interface {
+	// Read returns the live table (nil if it does not exist).
+	Read(ctx context.Context) (*nftTable, error)
+	// Apply applies ops (from planNFT) in one netlink batch.
+	Apply(ctx context.Context, ops []nftOp) error
+	// Counters returns the packet counts of the table's named counters.
+	Counters(ctx context.Context) (map[string]uint64, error)
 }
-
-func (c ScratchCmd) String() string { return strings.Join(c.Args, " ") }
 
 // Announcer tells neighbours that this node now answers for ip on dev
 // (gratuitous ARP / unsolicited neighbour advertisement).
@@ -50,39 +45,10 @@ type Announcer interface {
 	Announce(ctx context.Context, dev string, ip netip.Addr)
 }
 
-// ExecSystem is the real System.
-type ExecSystem struct{ ProcSys string } // default /proc/sys
+// HostSystem is the real System.
+type HostSystem struct{ ProcSys string } // default /proc/sys
 
-// Run implements System.
-func (e ExecSystem) Run(ctx context.Context, stdin, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
-	}
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		return out.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
-	}
-	return out.String(), nil
-}
-
-// RunScratch implements System.
-func (e ExecSystem) RunScratch(ctx context.Context, cmds ...ScratchCmd) (string, error) {
-	var out string
-	err := runInScratchNetns(func() error {
-		for _, c := range cmds {
-			var err error
-			if out, err = e.Run(ctx, c.Stdin, c.Args[0], c.Args[1:]...); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	return out, err
-}
-
-func (e ExecSystem) path(p string) string {
+func (e HostSystem) path(p string) string {
 	root := e.ProcSys
 	if root == "" {
 		root = "/proc/sys"
@@ -91,18 +57,19 @@ func (e ExecSystem) path(p string) string {
 }
 
 // ReadSysctl implements System.
-func (e ExecSystem) ReadSysctl(p string) (string, error) {
+func (e HostSystem) ReadSysctl(p string) (string, error) {
 	b, err := os.ReadFile(e.path(p))
 	return strings.TrimSpace(string(b)), err
 }
 
 // WriteSysctl implements System.
-func (e ExecSystem) WriteSysctl(p, v string) error { return os.WriteFile(e.path(p), []byte(v), 0o644) }
+func (e HostSystem) WriteSysctl(p, v string) error { return os.WriteFile(e.path(p), []byte(v), 0o644) }
 
 // Linux implements Dataplane on a Linux host (agent runs with hostNetwork and
 // CAP_NET_ADMIN / privileged).
 type Linux struct {
 	Sys      System
+	NFT      NFT
 	NL       Netlink
 	CT       Conntrack
 	Announce Announcer
@@ -112,8 +79,6 @@ type Linux struct {
 	Now      func() time.Time
 
 	mu        sync.Mutex
-	lastNFT   string // rendered script applied last
-	lastList  string // `nft -s list table` right after that apply
 	ctCache   map[netip.Addr]ctCacheEntry
 	ctLogOnce [2]sync.Once // per family: log the conntrack filter mode once
 }
@@ -132,7 +97,7 @@ func NewLinuxWithOptions(opt Options) (*Linux, error) {
 	if err := opt.validate(); err != nil {
 		return nil, err
 	}
-	return &Linux{Sys: ExecSystem{}, NL: newRTNL(), CT: newCTNetlink(), Announce: NewAnnouncer(), Opt: opt, UsageTTL: 3 * time.Second}, nil
+	return &Linux{Sys: HostSystem{}, NFT: newNFTNetlink(), NL: newRTNL(), CT: newCTNetlink(), Announce: NewAnnouncer(), Opt: opt, UsageTTL: 3 * time.Second}, nil
 }
 
 func (l *Linux) now() time.Time {
@@ -173,17 +138,6 @@ func (l *Linux) Current(ctx context.Context) (Current, error) {
 	return c, nil
 }
 
-// benignDeleteErr reports nft errors meaning "already gone".
-func benignDeleteErr(err error) bool {
-	s := err.Error()
-	for _, m := range []string{"No such file", "No such process", "Cannot find device", "does not exist", "No such device"} {
-		if strings.Contains(s, m) {
-			return true
-		}
-	}
-	return false
-}
-
 func (l *Linux) run(ctx context.Context, ops []Op, tolerant bool) error {
 	var errs []error
 	for _, op := range ops {
@@ -210,85 +164,49 @@ func (l *Linux) sysctls(ss []Sysctl) error {
 	return errors.Join(errs...)
 }
 
-func (l *Linux) listTable(ctx context.Context) (string, bool) {
-	out, err := l.Sys.Run(ctx, "", "nft", "-s", "list", "table", NFTFamily, NFTTable)
+// syncNFT brings the table in line with want (nil: no table). The live table
+// is read back over netlink and compared structurally with the desired
+// model; nothing is sent when they are equal (agent restarts and upgrades
+// adopt an identical table, whoever created it). Otherwise the difference is
+// applied in place as one transaction (planNFT): base chains are kept (so no
+// netfilter hook is unregistered and no packet held in nfqueue is dropped),
+// counters keep their values.
+func (l *Linux) syncNFT(ctx context.Context, want *nftTable) error {
+	logger := log.FromContext(ctx).WithName("dataplane")
+	live, err := l.NFT.Read(ctx)
 	if err != nil {
-		return "", false
+		return err
 	}
-	return out, true
-}
-
-// syncNFT updates the table in place (nftUpdateScript) when the rendered
-// definition changed or the kernel copy drifted from what was applied.
-// Skipping unchanged updates keeps the ruleset generation stable; in-place
-// updates keep the counters and never unregister a hook (held packets).
-func (l *Linux) syncNFT(ctx context.Context, script string) error {
-	listing, exists := l.listTable(ctx)
-	if script == "" {
-		l.lastNFT, l.lastList = "", ""
-		if !exists {
-			return nil
-		}
-		if _, err := l.Sys.Run(ctx, "", "nft", "delete", "table", NFTFamily, NFTTable); err != nil && !benignDeleteErr(err) {
-			return err
-		}
+	ops := planNFT(want, live)
+	if len(ops) == 0 {
 		return nil
 	}
-	if exists && script == l.lastNFT && listing == l.lastList {
-		return nil
-	}
-	if exists && l.lastNFT == "" && l.adoptable(ctx, script, listing) {
-		// First sync of this process (agent restart) and the kernel already
-		// has exactly the rendered table: keep it instead of replacing it, so
-		// its counters (sid_rx) survive restarts and nothing is reloaded.
-		l.lastNFT, l.lastList = script, listing
-		return nil
-	}
-	upd := nftUpdateScript(script, parseNFTObjects(listing), exists)
-	if _, err := l.Sys.Run(ctx, upd, "nft", "-f", "-"); err != nil {
-		if !exists {
-			l.lastNFT = ""
-			return err
-		}
-		// e.g. an object whose type changed: fall back to the atomic replace
-		// (drops held packets, see nftupdate.go)
-		log.FromContext(ctx).WithName("dataplane").Info("in-place nft update failed, replacing the table", "error", err.Error())
-		if _, err2 := l.Sys.Run(ctx, replaceScript(script), "nft", "-f", "-"); err2 != nil {
-			l.lastNFT = ""
-			return errors.Join(err, err2)
+	if logger.V(1).Enabled() {
+		for _, op := range ops {
+			logger.V(1).Info("nft", "op", op.String())
 		}
 	}
-	l.lastNFT = script
-	l.lastList, _ = l.listTable(ctx)
+	err = l.NFT.Apply(ctx, ops)
+	if err == nil {
+		logger.Info("nftables updated", "operations", len(ops))
+		return nil
+	}
+	if live == nil || want == nil {
+		return err
+	}
+	// e.g. a hand-edited object the in-place update cannot handle: replace
+	// the table atomically (unregisters the hooks, drops held packets)
+	logger.Info("in-place nft update failed, replacing the table", "error", err.Error())
+	if err2 := l.NFT.Apply(ctx, append([]nftOp{{Kind: opDelTable}}, planNFT(want, nil)...)); err2 != nil {
+		return errors.Join(err, err2)
+	}
 	return nil
-}
-
-// adoptable reports whether the existing table (listing, `nft -s list table`)
-// is exactly what script produces. The script is loaded into a throwaway
-// network namespace and listed there, so the comparison is between two
-// nft listings of the same nft/kernel (objects sorted: in-place updates
-// append new objects). Any error means "no" (the table is then updated).
-func (l *Linux) adoptable(ctx context.Context, script, listing string) bool {
-	if listing == "" {
-		return false
-	}
-	canon, err := l.Sys.RunScratch(ctx,
-		ScratchCmd{Stdin: script, Args: []string{"nft", "-f", "-"}},
-		ScratchCmd{Args: []string{"nft", "-s", "list", "table", NFTFamily, NFTTable}})
-	return err == nil && canon != "" && canonicalListing(canon) == canonicalListing(listing)
 }
 
 // Counters returns the packet counts of the table's named counters (empty if
 // the table does not exist).
 func (l *Linux) Counters(ctx context.Context) (map[string]uint64, error) {
-	out, err := l.Sys.Run(ctx, "", "nft", "-j", "list", "counters", "table", NFTFamily, NFTTable)
-	if err != nil {
-		if benignDeleteErr(err) {
-			return map[string]uint64{}, nil
-		}
-		return nil, err
-	}
-	return ParseCounters(out)
+	return l.NFT.Counters(ctx)
 }
 
 // Apply implements Dataplane.
@@ -326,7 +244,7 @@ func (l *Linux) Apply(ctx context.Context, s State) error {
 	if err := l.run(ctx, p.Adds, false); err != nil {
 		errs = append(errs, err)
 	}
-	if err := l.syncNFT(ctx, d.NFT); err != nil {
+	if err := l.syncNFT(ctx, d.Table); err != nil {
 		errs = append(errs, err)
 	}
 	if err := l.run(ctx, p.Deletes, true); err != nil {
@@ -374,7 +292,7 @@ func (l *Linux) Cleanup(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var errs []error
-	if err := l.syncNFT(ctx, ""); err != nil {
+	if err := l.syncNFT(ctx, nil); err != nil {
 		errs = append(errs, err)
 	}
 	facts, err := l.Facts(ctx)

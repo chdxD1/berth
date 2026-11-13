@@ -621,6 +621,9 @@ basis of the "explained stall" rule in [the restart group](#the-restart-group).
    - Result: same table handle and monotonic counters across every restart
      scenario.
    - Unit test: `TestApplyAdoptsIdenticalTableAfterRestart`.
+   - Superseded by the netlink applier (see "nftables over netlink" below):
+     the agent reads the live table back over netlink and compares it
+     structurally with the rendered model; no throwaway netns, no `nft`.
 
 4. **Leak protection** ([leak-protection.md](leak-protection.md), [cni-chaining.md](cni-chaining.md)).
    - `onUnavailable` and a guard chain at `forward` (`filter + 10`) in the same table.
@@ -681,9 +684,9 @@ They caused failures that were not berth's:
 ## Netlink dataplane (no `ip` / `conntrack` binaries)
 
 The agent programs links, addresses, routes, rules and proxy neighbour entries
-over rtnetlink and reads / deletes conntrack entries over ctnetlink; the only
-binary it executes is `nft`. The image ships `nftables` and `ca-certificates`
-only (`ip`, `conntrack` absent, checked in the built image). Design, kernel
+over rtnetlink and reads / deletes conntrack entries over ctnetlink. (At
+that step the only binary it still executed was `nft`; since "nftables over
+netlink" below it executes none.) Design, kernel
 quirks and measurements: [hack/spike/NOTES.md](../hack/spike/NOTES.md),
 "Addendum: netlink".
 
@@ -728,6 +731,78 @@ migration. A first attempt with an ad-hoc UDP generator lost the generator
 flows on one worker (11 of 20 already before the roll); its metric also
 matched the node's conntrack afterwards (1 = 1), and the run was repeated
 with the suite's load generator as above.
+
+## nftables over netlink (no binaries in the image)
+
+The agent programs its nftables table over nfnetlink with
+`github.com/google/nftables` (one batch = one transaction per update) and
+executes no external command at all. The image is distroless static
+(`gcr.io/distroless/static-debian12`, pinned by digest): `berth`,
+`berth-cni`, CA certificates, tzdata, `/etc/passwd`; no shell, no `nft`,
+`ip`, `conntrack`, `cp` (checked by listing the built image). The CNI
+plugin is copied to the host in Go, probes are HTTP, `berth cleanup` runs
+as the container's arguments (or `kubectl exec <agent> -- berth cleanup`,
+no shell needed). To inspect the ruleset use the node's `nft list table
+inet berth`. Image size: 211 MB on disk / 52.8 MB compressed content before
+(debian bookworm-slim + nftables), 89.3 MB / 21.5 MB after (`docker images`).
+
+The live table is read back over netlink and compared structurally with the
+rendered model; equal means no transaction (restart and upgrade adoption),
+different means an in-place update of only the differing sets and chains
+(base chains are never deleted, counters never re-created). Design, library
+gaps and byte-order findings: [hack/spike/NOTES.md](../hack/spike/NOTES.md),
+"Addendum: nftables over netlink".
+
+Runs with this change (kernel 7.0, same environment as above):
+
+| run | alloc | matrix | negative | icmperr | bulk | failover | dest | leak | metrics | restart | final | total | elapsed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| kindnet, from scratch, Dockerfile build | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | 39/0 | 144/0 | 2/0 | **411/0/3** | 2136 s |
+| Calico v3.33.0, from scratch (`PREBUILT=1`, same distroless base) | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | 39/0 | 144/0 | 2/0 | **411/0/3** | 2018 s |
+| Cilium 1.20.4 A (`kubeproxy`), from scratch (`PREBUILT=1`) | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | 39/0 | 144/0 | 2/0 | **411/0/3** | 2230 s |
+| Cilium 1.20.4 B (`kpr-legacy`), from scratch (`PREBUILT=1`) | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 58/1/3 | 39/0 | 126/0 | 1/1 | 387/2/3 | 2348 s |
+| Cilium B, **partial** rerun `REUSE=1 ONLY=leak`, new image | | | | | | | | 58/1/3 | | | 2/0 | 60/1/3 | |
+| Cilium B, **partial** rerun `REUSE=1 ONLY=leak`, previous commit's image (comparison) | | | | | | | | 57/2/3 | | | 2/0 | 59/2/3 | |
+| Cilium B, **partial** rerun `REUSE=1 ONLY=leak`, new image, agents at debug log level | | | | | | | | 59/0/3 | | | 2/0 | **61/0/3** | |
+
+Cilium B notes (restart has 18 checks fewer without kube-proxy). The two
+failures of the full run: (1) leak "chain off + Drop: every pod reached
+world with the EIP within 6 s" (slowest 7.29 s, pods r1-1/r1-2 of the
+fresh-node round; medians as in every other run). The agents' logs show the
+worker's block and nft update at the claim second and the gateway's
+steering in the same second, and those pods left nothing un-NATed, so
+their rules were in place before they sent. (2) final "agents logged no
+errors": one `Reconciler error` on a PortBlock API call during the
+agent-restart-while-pods-start scenario (agent code untouched by this
+change; the pod was replaced before its full message could be read; not
+reproduced in the three reruns). Leak-group reruns on the same cluster:
+the timing check failed once more with the new image (8.36 s, again
+r1-1/r1-2) and passed in the third (4.27 s, whole leak group 59/0/3);
+with the previous commit's image it passed (3.42 s), but two other leak
+checks failed there ("exhaustion Allow (control)": world saw 0 packets;
+"agent down: selected pod does not start"). On this 2-CPU host the Cilium B
+leak group is therefore not stable with either image; a regression in the
+timing check is not proven, but also not excluded by 3 + 1 runs. Dataplane apply duration on the worker during
+those reruns: mean 34 ms (81 applies, 83 % < 50 ms) with the new agent,
+78 ms (80 applies, 54 % < 50 ms) with the previous one.
+
+Agent upgrade under traffic (kindnet cluster after the full run, script
+reusing the restart group's scenario): every berth pod rolled to the
+previous commit's image (`nft -f`), a Hold egress with no obtainable block
+created (its guard chain queues new flows; a pod sending to world the
+whole time), long-lived TCP sessions v4 + v6 on both workers plus a new
+connection every ~1.25 s, then every berth pod rolled to the new image.
+27 PASS / 0 FAIL: sessions alive on the same world port (longest echo gap
+0.27 s, no retransmission), 28/28 new connections during the roll ok,
+PortBlocks identical (names + UIDs), nft table and base chain handles
+unchanged on all nodes, the `nft -s` ruleset, devices, routes, rules and
+proxies unchanged, no named counter decreased (`sid_rx` 28191 -> 28424 on
+the remote source), the new agents logged 0 nftables transactions (they
+adopted the old agent's table as is), the Hold egress's queue rules stayed,
+its hold counters kept rising (180/176 -> 187/183) and world received 0
+packets from that pod (fail closed throughout). Held packets themselves
+live in the agent process's nfqueue socket: those in flight when the old
+process exits are dropped by the kernel (no bypass), at any version.
 
 ## Known limitations
 

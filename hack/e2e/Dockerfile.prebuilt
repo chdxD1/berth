@@ -1,9 +1,6 @@
 # Fast iteration image: same runtime as /Dockerfile, but with a binary built on
 # the host (hack/e2e/run.sh with PREBUILT=1).
-FROM debian:bookworm-slim
-RUN apt-get update \
- && apt-get install -y --no-install-recommends nftables ca-certificates \
- && rm -rf /var/lib/apt/lists/*
+FROM gcr.io/distroless/static-debian12@sha256:d75cdd72874d4790092fcb1b058493ecf6bb5bf2b2b897045b00ff01d91843f2
 COPY berth /usr/local/bin/berth
 COPY berth-cni /usr/local/bin/berth-cni
 ENTRYPOINT ["/usr/local/bin/berth"]

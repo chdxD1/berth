@@ -319,9 +319,8 @@ ip6 saddr @g0_v6_pods ip6 daddr vmap @g0_v6_dst
 - Test-harness gotcha: a world with several addresses breaks SCTP (multi-homed association, replies may come from another address) and wildcard UDP6 replies (source selection). Bind SCTP listeners per address and mark secondary IPv6 addresses deprecated (`preferred_lft 0`).
 
 ## Addendum: netlink instead of `ip`, `conntrack` and `sysctl`
-The agent no longer executes `ip` or `conntrack`; the only binary it runs is `nft` (the table is
-loaded as one atomic `nft -f` transaction, as kube-proxy's nftables backend does). The image
-ships `nftables` and `ca-certificates` only. Verified on kernel 7.0 (root tests in
+The agent no longer executes `ip` or `conntrack`. (At this step the only binary it still ran
+was `nft`; see "Addendum: nftables over netlink" below: it now runs none.) Verified on kernel 7.0 (root tests in
 `internal/dataplane`, run in a scratch netns, plus the kind e2e suite, see docs/compatibility.md).
 
 **rtnetlink** (`internal/dataplane/netlink_linux.go`, `github.com/vishvananda/netlink` v1.3.1):
@@ -398,3 +397,86 @@ entries are deleted one by one by sending back the dump's raw `CTA_TUPLE_ORIG`, 
   counting (NEW/DESTROY groups): avoids the walk, but still needs periodic full dumps to correct
   drift and ENOBUFS loss under churn; not worth the state for a sample taken every few seconds
   once the dump costs ~60 ms on a 200k-entry table.
+
+## Addendum: nftables over netlink (no binaries at all)
+The agent executes no external command any more. The table `inet berth` is programmed with
+`github.com/google/nftables` v0.3.0 over nfnetlink; the image is distroless static (CA
+certificates, tzdata, `/etc/passwd`; no shell, no `nft`, `ip` or `conntrack`). To look at
+the ruleset, use the node's own `nft list table inet berth`.
+
+**Design** (`internal/dataplane/nftmodel.go`, `nftnl_linux.go`):
+- `Render` builds a structured model next to the nft text: counters, sets / verdict maps with
+  their elements (inclusive ranges for interval sets), chains (base chains with type, hook,
+  priority, policy), rules as expression lists, exactly the expressions nft generates for the
+  text (meta nfproto dependency in front of the first `ip`/`ip6` match, `ct state new` as a
+  bitwise test, `!=` as an inverted lookup, NAT with `imm` registers ...). Every rule carries its
+  nft text too (logs, op dumps); the text of the whole table is still the golden file.
+- `Read` dumps the live table over netlink into the same model. Interval set elements are
+  decoded back into ranges, anonymous sets are inlined into the lookup that uses them, so the
+  comparison is structural (expression by expression, set by content) and independent of
+  handles, element order, interval encoding, nft display metadata (set datatype / userdata)
+  and NAT max registers the kernel fills in.
+- `planNFT(want, live)` is pure: nothing at all when equal; otherwise counters only added /
+  deleted (never re-created: values survive), changed sets flushed and refilled (re-created
+  only if flags / key length changed), changed chains flushed and refilled, a chain that looks
+  up a re-created set rewritten, stale chains / sets / counters deleted after their users.
+  Base chains are never deleted while they exist (a policy change is an in-place chain update);
+  only a base chain with another type/hook/priority (hand edit) is re-registered. The ops go
+  out as ONE netlink batch (one transaction). Only if that batch fails is the table replaced
+  atomically (delete + full load, one batch; drops held packets, logged).
+- Agent restart and upgrade: the first sync reads the live table and finds no difference, so
+  no transaction (counters and handles stay). The previous agent's table (created and updated
+  with `nft -f`) reads back identical to the model for every golden scenario
+  (`TestNFTNetlinkMatchesGolden`, step 2), so an upgrade adopts it without a transaction.
+
+**Library gaps filled locally** (all in `nftnl_linux.go`, small and tested):
+- Set dump: the library's set decoder stores a verdict data type in `KeyType` (overwriting the
+  key type and length of every verdict map), and its element decoder returns a verdict as raw
+  nested bytes (`VerdictData` stays nil). Sets and elements are dumped with the raw
+  `NETLINK_NETFILTER` helpers of ctnetlink_linux.go and decoded by the agent.
+- Anonymous sets with many elements: `SetAddElements` refuses anonymous sets, and `AddSet`
+  puts all elements into one attribute whose length field is 16 bits. Elements are sent in
+  chunks of 256; later chunks of an anonymous set go through a non-anonymous copy of the
+  library's `Set` (same `__set%d` name and transaction id, which is how the kernel resolves
+  it). A constant set is capped by the kernel at its declared size, so the size is the full
+  count. Covered by the "edges" scenario (anonymous vmap with ~600 intervals).
+- Key byte order in set userdata: the library always declares big endian for anonymous,
+  constant and interval sets. That is display metadata only (the kernel ignores it), but nft
+  would then print host-order keys (`ct state` sets, the `numgen` vmap) byte-swapped. The value
+  is patched in the queued NEWSET message (reflection on the Conn's batch; fails loudly if the
+  layout changes, pinned by `TestSetKeyByteOrder`, no root needed).
+- Big transactions: socket buffers raised with `SO_SNDBUFFORCE` / `SO_RCVBUFFORCE` (as nft).
+
+**Byte order and encodings** (all verified against the kernel: loaded over netlink, read back,
+and compared with what `nft -f` of the golden text produces):
+- Network order: addresses, ports (`th dport`, NAT proto range registers), ICMP / ICMPv6 echo
+  id, raw payload matches (`@th,224,16` = transport offset 28, 2 bytes).
+- Host order: `meta mark` (bitwise mask and xor), `ct state` bits (u32), `numgen` results (u32
+  keys of the vmap).
+- Interval sets: each range `[lo, hi]` is a start element `lo` plus an interval-end element
+  `hi+1` (end-exclusive), none when `hi` is the maximum key (`255.255.255.255`, `ffff:...`,
+  port 65535). nft adds a leading interval-end element at 0 for named sets when the first range
+  does not start at 0 and keeps the end element between adjacent ranges; for anonymous sets it
+  drops such redundant end elements. The agent encodes the same way (no auto-merge; the
+  renderer already merges adjacent equal verdicts). Reading back accepts either encoding.
+- Verdict map elements with `jump`: the target chain must exist in the same batch before the
+  elements (chains are added first).
+- NAT: `snat ip|ip6 to ADDR:LO-HI` = `imm reg1 ADDR; imm reg2 LO; imm reg3 HI; nat snat family
+  ip|ip6 addr reg1 proto reg2 reg3 flags NF_NAT_RANGE_PROTO_SPECIFIED`; a single port omits
+  reg3 (the kernel dumps max = min). Family is the NAT family, not the table's (inet).
+- Priorities: raw = -300, filter + 10 = 10, srcnat - 10 = 90; the `inet` nat chain at
+  postrouting works as before.
+- `queue num 4600` = queue expression num 4600, total 1, no flags (no bypass: fail closed).
+- The ICMP echo steering map was declared `typeof icmp id : verdict` by nft; over netlink it is
+  `type inet_service : verdict` (same 16-bit network-order key; the kernel ignores the type).
+  `nft list` therefore shows the type line and the keys as numbers either way.
+
+**Tests**: pure model / diff tests without root (`nftmodel_test.go`, plus a simulator with the
+kernel's reference rules, `nftsim_test.go`); root tests in a scratch netns with the host's
+`nft` as a test-only oracle: for every golden scenario plus "edges", (1) load over netlink and
+read back: no difference, (2) load the golden text with `nft -f` and read back over netlink: no
+difference, (3) `nft -s list table inet berth` of both tables is identical (normalised).
+`TestNetnsIntegration` applies a sequence of states in place (table and base chain handles
+unchanged, each result equal to a fresh load, a second apply sends nothing, drift repaired,
+restart adoption sends nothing, cleanup leaves nothing); `TestHoldNetnsIntegration` keeps
+passing (held packets survive the in-place update).

@@ -118,15 +118,17 @@ without an element is not NATed. Hard exclusions are subtracted while flattening
 so the old `daddr != @nonat` sets are gone. The union of the hard exclusions of
 all egresses in a group applies to the whole group.
 
-The same constructs work for IPv6 with nft 1.0.6 (the agent image) and 1.1.6
-(host): `type ipv6_addr : verdict` with `flags interval` and range keys
+The same constructs work for IPv6 (checked with nft 1.0.6 and 1.1.6 when the
+agent still loaded the table with `nft -f`; the agent now programs the same
+expressions over netlink, see NOTES.md "Addendum: nftables over netlink"):
+`type ipv6_addr : verdict` with `flags interval` and range keys
 `a-b : jump chain`. Only the single-statement `snat to numgen map` form is broken
 for IPv6 (NOTES.md); this design does not use it.
 
 ## Changing a spec
 
 Edits to `destinations`, `bypassCIDRs` and `excludedCIDRs` are picked up by every
-agent through its EgressNAT watch and re-render the table (one atomic replace,
-skipped if the ruleset is unchanged). Established flows keep their conntrack
+agent through its EgressNAT watch and re-render the table (updated in place in one
+transaction, skipped if the live table already equals the rendered one). Established flows keep their conntrack
 NAT mapping, so they survive. No PortBlock is created, deleted or changed:
 they depend on the egress IPs, the port range and the block size, not on destinations.

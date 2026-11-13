@@ -127,6 +127,11 @@ make docker-build
 kubectl apply -k config
 ```
 
+The image is distroless (static binaries and CA certificates; no shell, no `nft`, `ip` or
+`conntrack`): the agent programs nftables, routes and conntrack over netlink and executes no
+external command. To inspect what it programmed, use the node's tools, e.g.
+`nft list table inet berth`.
+
 ## How the pieces fit
 
 | Component | Runs as | Does |

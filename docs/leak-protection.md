@@ -124,12 +124,14 @@ with ENOENT and none reached the destination. After deleting an unrelated
 table's base chain, same result. After an in-place update, all 8 left SNATed
 with the new rule. Consequences:
 
-- The agent updates its table **in place** in one transaction: flush rules
-  and sets, delete objects no longer rendered, add the definition. The base
-  chains (`sid_watch`, `guard`, `postrouting`, `steer`) are rendered whenever
-  the table exists, so an update never unregisters a hook. As a side effect,
-  counters and the table handle survive every update. The old atomic replace
-  is only a fallback if the in-place transaction fails.
+- The agent updates its table **in place** in one netlink transaction: it
+  reads the live table back, compares it structurally with the rendered one
+  and only flushes and refills the sets and chains that differ, adds what is
+  new and deletes what is no longer rendered. The base chains (`sid_watch`,
+  `guard`, `postrouting`, `steer`) are rendered whenever the table exists and
+  are never deleted, so an update never unregisters a hook. Counters and the
+  table handle survive every update. The atomic replace (delete table +
+  definition) is only a fallback if the in-place transaction fails.
 - Other components that delete base chains in the node's netns (rare:
   iptables-nft and kube-proxy keep their base chains) make the held packets
   of that moment drop. That fails closed, and TCP/SCTP retransmit.
