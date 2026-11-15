@@ -1,7 +1,8 @@
 # Berth on Calico's eBPF dataplane
 
 Status: **supported with the agent flag `--snat-mark=0x03000000`** and pools with `natOutgoing: Enabled`
-(November 2026, measured on kind). The investigation below used a stand-in nft table in the e2e
+(November 2026, measured on kind). Pools with `natOutgoing: Disabled` additionally need
+`--bpf-divert=on` ([below](#the-bpf-divert-on-calico-natoutgoing-disabled)). The investigation below used a stand-in nft table in the e2e
 harness (`CALICO_BYPASS_MARK=1`, since removed); the agent now sets the mark itself, see
 [Agent flag](#agent-flag). Marks: **[observed]**
 (test cluster), **[source]** (Calico v3.33.0 source or docs, linked), **[inferred]**.
@@ -13,7 +14,7 @@ harness (`CALICO_BYPASS_MARK=1`, since removed); the agent now sets the mark its
 | Calico eBPF, pools with `natOutgoing: Enabled` (the usual setup), Berth unchanged | **Works for pods on non-gateway nodes, fails for pods on the gateway node** (TCP, UDP, ICMP; SCTP works). Matrix 18/24. |
 | as above + **bypass mark** for Berth-SNATed packets (`CALICO_BYPASS_MARK=1`, one nft rule per node) | **Works.** matrix 24/0, negative 7/0, icmperr 6/0, bulk 6/0, dest 93/0, leak 58/1/3, restart 118/1. The 2 remaining FAILs are one-offs (see [e2e](#e2e-results)). Needs a small agent change to be supported. |
 | `natOutgoing: Disabled`, Berth unchanged | **Does not work**: pod traffic is FIB-redirected past netfilter and leaves with the pod IP (matrix 0/24). |
-| `natOutgoing: Disabled` + tcx divert PoC ([`hack/bpf-poc`](../hack/bpf-poc/)) | Works only with the new option `RETURN_MARK=0x03000000` (same bypass mark): matrix 24/0. With the Cilium setting (`RETURN_MARK=0`) the gateway-node pod fails as above (18/24). Not needed when `natOutgoing` is on. |
+| `natOutgoing: Disabled` + agent flags **`--bpf-divert=on --snat-mark=0x03000000`** (the BPF divert, [cilium-ebpf.md](cilium-ebpf.md)) | **Works for selected pods**: matrix 24/0, icmperr 6/0, bulk 6/0, divert 9/0; negative 5/2 (unselected pods leave with their pod IP: that is what `natOutgoing: Disabled` means). The `--snat-mark` value is also the mark the divert program hands SNATed packets to Calico with; without it (the Cilium setting, 0) the gateway-node pod fails as above (18/24, measured with the proof of concept). Not needed when `natOutgoing` is on. |
 
 | Calico eBPF, `natOutgoing: Enabled`, agents started with **`--snat-mark=0x03000000`** (no stand-in table) | **Works.** matrix 24/0, negative 7/0, icmperr 6/0, bulk 6/0, dest 93/0 (138/0 in total, 599 s). Leak, restart, failover and announce mode Service were not re-run with the flag. |
 
@@ -142,7 +143,14 @@ gateway (`ip route add local <EIP> dev lo table local`); the FIB lookup then ret
 and Calico passes the packet up. Not pursued: the gateway kernel would own the EIP (answers echo
 requests and TCP RSTs for unallocated ports).
 
-## The tcx divert PoC on Calico (natOutgoing disabled)
+## The BPF divert on Calico (natOutgoing disabled)
+
+Agent flags `--bpf-divert=on --snat-mark=0x03000000` ([cilium-ebpf.md](cilium-ebpf.md) describes
+the divert). Measured with the integrated agent (run 9 below): matrix 24/0, negative 5/2, icmperr
+6/0, bulk 6/0. The observations in this section were made with the proof of concept, a standalone
+version of the same program attached by hand before it became part of the agent (its
+`RETURN_MARK` option is now the agent's `--snat-mark`).
+
 
 - [observed] With `natOutgoing: false` on both IPPools (patched directly on the
   `crd.projectcalico.org` IPPools: the operator refuses to change pools while the Calico API server
@@ -151,20 +159,19 @@ requests and TCP RSTs for unallocated ports).
 - [source] Calico's tcx attach uses libbpf `bpf_program__attach_tcx()` with empty options, i.e.
   **appends at the tail**, and on every restart first tries `link.Update()` on its pinned link, which
   keeps the position (`felix/bpf/tc/attach.go` `tryUpdateExistingLink`, [attach]; [libbpf_api.h]).
-  It removes only its own pins. Same properties the PoC relies on with Cilium.
-- [observed] `hack/bpf-poc/attach.sh` unchanged put `berth_divert` first: `eth0 TCXEgress: 1. berth_divert
+  It removes only its own pins. Same properties the divert relies on with Cilium.
+- [observed] Attached at the head of the chain, `berth_divert` ran first: `eth0 TCXEgress: 1. berth_divert
   2. cali_tc_preamble`.
 - (a) **Second pass, src = EIP**: Calico's `to-HEP` treats it like Berth's SNATed packets above:
   it tracks the EIP tuple, and on the gateway node the reply is FIB-redirected to `berth-eip`
-  (matrix 18/24, the same six gateway-node failures). With the new PoC option `RETURN_MARK=0x03000000`
-  the second pass hands the packet over with Calico's bypass mark instead of mark 0 and Calico lets it
+  (matrix 18/24, the same six gateway-node failures). With `RETURN_MARK=0x03000000` (now
+  `--snat-mark=0x03000000`) the second pass hands the packet over with Calico's bypass mark instead of mark 0 and Calico lets it
   through untouched: **matrix 24/0, icmperr 6/0, bulk 6/0**.
 - (b) **Decapsulated reply for a flow Calico never saw with the EIP**: no Calico program sees the
   inner packet before netfilter; after reverse NAT the `to-WEP` program matches the pod's
   `from-WEP` entry (`172.18.255.245:9001 <-> 10.244.240.254:33659 ... B-A`, opener = pod) and delivers.
-- Not run with the divert: dest, leak, restart. The new destination-only divert in `divert.c` was
-  exercised by the matrix/negative/icmperr/bulk groups only (counters `nonat 28` on one node from the
-  negative group). The established-flow-after-destination-removal case (dest group) is open.
+- Not run on Calico with the divert: dest, leak, restart (they were run on Cilium, see
+  [cilium-ebpf.md](cilium-ebpf.md#test-results)).
 - The configuration has no practical use as long as `natOutgoing` can be enabled: with it disabled,
   unselected pods leave with their pod IP (negative 5/2: "unselected pod leaves with node IP" fails by
   design of that pool setting).
@@ -204,8 +211,9 @@ requests and TCP RSTs for unallocated ports).
 | 8 | same | dest | **95/0** (dest 93/0, final 2/0), 333 s |
 | 7 | + `bpfHostConntrackBypass: true` | matrix | **26/0** |
 | 4 | natOutgoing off, Berth unchanged | matrix | **2/24** (matrix 0/24) |
-| 5 | natOutgoing off + divert, `RETURN_MARK=0` | matrix | **20/6** (matrix 18/6, the same gateway-local six) |
-| 6 | natOutgoing off + divert, `RETURN_MARK=0x03000000` | matrix negative icmperr bulk | **43/2**: matrix 24/0, negative 5/2 (unselected pods keep their pod IP: no natOutgoing), icmperr 6/0, bulk 6/0, final 2/0 |
+| 5 | natOutgoing off + divert (proof of concept), `RETURN_MARK=0` | matrix | **20/6** (matrix 18/6, the same gateway-local six) |
+| 6 | natOutgoing off + divert (proof of concept), `RETURN_MARK=0x03000000` | matrix negative icmperr bulk | **43/2**: matrix 24/0, negative 5/2 (unselected pods keep their pod IP: no natOutgoing), icmperr 6/0, bulk 6/0, final 2/0 |
+| 9 | natOutgoing off, integrated agent with `--bpf-divert=on --snat-mark=0x03000000` (fresh cluster, `CALICO_MODE=bpf CALICO_NAT_OUTGOING=Disabled BPF_DIVERT=1 PREBUILT=1`) | matrix negative icmperr bulk | **52/2** (412 s): matrix 24/0, negative 5/2 (as in run 6: the unselected pod's v4 and v6 connections time out, it leaves with its pod IP), icmperr 6/0, bulk 6/0, divert 9/0 (program pinned on `eth0`, 156-161 packets diverted per node, as many returned, 0 leak drops, 0 re-attachments), final 2/0 |
 
 The three FAILs of run 3:
 - dest "coil: default dest+bypass: v4 icmp to WORLD -> node": the ping got its reply, but world's
@@ -226,7 +234,7 @@ XFAILs: the documented chain-off leaks, as on every CNI. The restart group has 1
 - The bypass mark is a harness stand-in; the agent would need the one-statement change (and a way
   to enable it) before Calico eBPF can be called supported.
 - Announce mode Service and failover were not run on Calico eBPF.
-- The divert PoC on Calico was only run with matrix/negative/icmperr/bulk.
+- The divert on Calico was only run with matrix/negative/icmperr/bulk.
 - Calico eBPF with real VXLAN encapsulation between nodes (different subnets) was not tested; kind's
   single subnet makes `VXLANCrossSubnet` route directly.
 

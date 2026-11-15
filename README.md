@@ -132,6 +132,9 @@ make docker-build
 kubectl apply -k config
 ```
 
+`make docker-build` compiles everything inside the image build, including the BPF object of
+`--bpf-divert`; the host needs only docker.
+
 The image is distroless (static binaries and CA certificates; no shell, no `nft`, `ip` or
 `conntrack`): the agent programs nftables, routes and conntrack over netlink and executes no
 external command. To inspect what it programmed, use the node's tools, e.g.
@@ -170,9 +173,11 @@ matrix, dynamic allocation, destinations, leak protection, gateway failover, res
 | kindnet + kube-proxy | passes |
 | Calico (iptables data plane) | passes |
 | Calico eBPF data plane, `natOutgoing` enabled, agent flag `--snat-mark=0x03000000` | passes the groups that were run (protocol matrix, destinations, ICMP errors, bulk); see [docs/calico-ebpf.md](docs/calico-ebpf.md) |
+| Calico eBPF data plane, `natOutgoing` disabled, agent flags `--bpf-divert=on --snat-mark=0x03000000` | protocol matrix, ICMP errors, bulk pass (only these were run); unselected pods keep their pod IP, as that pool setting implies |
 | Cilium with kube-proxy | passes |
 | Cilium, kube-proxy replacement, `bpf.hostLegacyRouting=true` | passes |
-| Cilium, kube-proxy replacement, eBPF host routing (its default) | **does not work** |
+| Cilium, kube-proxy replacement, eBPF host routing (its default), veth and netkit, agent flag `--bpf-divert=on` | protocol matrix, negative, ICMP errors, bulk, destinations: pass; leak protection and restarts: pass except timing checks (one per run in leak; on netkit, stalls of surviving sessions when everything restarts at once), never a packet with a wrong source; see [docs/cilium-ebpf.md](docs/cilium-ebpf.md#test-results) |
+| Cilium, kube-proxy replacement, eBPF host routing, **without** `--bpf-divert=on` | **does not work** |
 
 Announce mode `Service` was tested with MetalLB 0.16 (layer 2, and BGP with ECMP over three nodes to an
 FRR router) on kindnet (kube-proxy iptables, nftables and IPVS), Calico, Cilium with kube-proxy and Cilium
@@ -183,11 +188,13 @@ Exact versions, counts and required settings are in [docs/compatibility.md](docs
 
 ## Limitations
 
-- **Cilium eBPF host routing is not supported.** Berth's NAT is netfilter-based, and that data path
-  bypasses netfilter for pod traffic. A proof of concept that diverts selected flows back into
-  netfilter is described in [docs/cilium-ebpf.md](docs/cilium-ebpf.md).
-- **Calico eBPF needs `natOutgoing` enabled on the pools and the agent flag `--snat-mark=0x03000000`**;
-  with `natOutgoing` disabled it bypasses netfilter as well. See [docs/calico-ebpf.md](docs/calico-ebpf.md).
+- **Cilium with eBPF host routing (its kube-proxy replacement default, and every netkit setup) needs
+  the agent flag `--bpf-divert=on`, Linux 6.6 or newer and `net.ipv4.conf.all.rp_filter=0`.** Berth's
+  NAT is netfilter-based and that datapath bypasses netfilter; the flag loads a small BPF program that
+  sends selected pods' traffic through the host stack. Selected pods then get less single-flow
+  throughput. See [docs/cilium-ebpf.md](docs/cilium-ebpf.md).
+- **Calico eBPF needs the agent flag `--snat-mark=0x03000000`**, and with `natOutgoing` disabled on
+  the pools also `--bpf-divert=on`. See [docs/calico-ebpf.md](docs/calico-ebpf.md).
 - **An IPv6 underlay between nodes is required**, also for IPv4-only egress IPs.
 - **Announce mode `Builtin`: one active gateway per egress**, on a shared layer-2 segment. For several
   receiving nodes (BGP ECMP) or routed networks use announce mode `Service`, which needs a load-balancer
@@ -201,11 +208,20 @@ Exact versions, counts and required settings are in [docs/compatibility.md](docs
 ## Development
 
 ```sh
+make build                                 # binaries in bin/ (needs clang, see below)
 make test                                  # unit tests
 hack/e2e/run.sh                            # full suite on kind (kindnet)
 CNI=calico hack/e2e/run.sh
 CNI=cilium CILIUM_MODE=kubeproxy hack/e2e/run.sh
+CNI=cilium CILIUM_MODE=kpr BPF_DIVERT=1 hack/e2e/run.sh   # Cilium eBPF host routing + --bpf-divert=on
 ```
+
+Local builds need **clang and the libbpf headers** (Debian/Ubuntu: `clang libbpf-dev`) for the BPF
+object of `--bpf-divert`: `make bpf` compiles `internal/divert/bpf/divert.c` with bpf2go into
+`internal/divert/obj/` (not committed); `make build`, `make vet` and `make test` run it first, and
+`hack/e2e/run.sh` with `PREBUILT=1` as well. A plain `go build` without it still works, but that
+binary refuses `--bpf-divert=on`, and `go test ./internal/divert` fails with a message that says to
+run `make bpf`.
 
 ## References
 

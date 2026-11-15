@@ -51,9 +51,30 @@ checks): kindnet, Calico and Cilium A 285/0 each. Cilium B 177/0, run before
 the `dest` group existed. `dest` results for Cilium B (93/0) now exist from
 the partial run above.
 
-The KPR row with pure Cilium defaults (eBPF host routing and BPF masquerade;
-the common settings including `sctp.enabled=true` still applied) is **not
-supported**. That run was partial, covering the data-path groups only:
+Cilium kube-proxy replacement with its default datapath (eBPF host routing and BPF masquerade)
+works only with the agent flag **`--bpf-divert=on`** (harness: `BPF_DIVERT=1`), which sends selected
+pods' traffic through the host stack with a small BPF program; details and measurements in
+[cilium-ebpf.md](cilium-ebpf.md#test-results). Runs with the flag (`CILIUM_MODE=kpr BPF_DIVERT=1`,
+partial: no alloc, failover, metrics, `svc-*`; group `divert` checks the program's state):
+
+| variant | CNI chain | matrix | negative | icmperr | bulk | dest | leak | restart | divert | final | total | elapsed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Cilium 1.20.4 KPR, eBPF host routing, veth, `--bpf-divert=on` | native | 24/0 | 7/0 | 6/0 | 6/0 | 93/0 | 58/1/3 | 126/0 | 9/0 | 2/0 | **331/1/3** | 1810 s |
+| same cluster, rerun `ONLY=leak` | native | | | | | | 59/0/3 | | 9/0 | 2/0 | **70/0/3** | 855 s |
+| Cilium 1.20.4 KPR, eBPF host routing, netkit, `--bpf-divert=on` | native | 24/0 | 7/0 | 6/0 | 6/0 | 93/0 | 58/1/3 | 124/2 | 9/0 | 2/0 | **329/3/3** | 1931 s |
+| same cluster, rerun `ONLY=restart` | native | | | | | | | 118/1 | 9/0 | 2/0 | **129/1** | 794 s |
+
+The FAILs (two leak-group timing checks of the fresh-node round, and stalls of 4.3-6.5 s of
+surviving sessions in the netkit "all at once" restart scenario) are described in
+[cilium-ebpf.md](cilium-ebpf.md#test-results); none of them was a packet with a wrong source.
+
+Regression run with the flag off after `--bpf-divert` was added (kindnet, from scratch,
+`PREBUILT=1 ONLY="matrix dest leak restart"`): matrix 24/0, dest 93/0, leak 63/0/3, restart 144/0,
+final 2/0, **326/0/3** (1464 s); no `berth-div` device and nothing under `/sys/fs/bpf` on the nodes.
+
+The KPR row with pure Cilium defaults and **without** `--bpf-divert` (the common settings including
+`sctp.enabled=true` still applied) does not work. That run was partial, covering the data-path
+groups only:
 
 | variant | alloc | matrix | negative | icmperr | bulk | final |
 |---|---|---|---|---|---|---|
@@ -249,6 +270,8 @@ CNI=calico hack/e2e/run.sh
 CNI=cilium CILIUM_MODE=kubeproxy hack/e2e/run.sh       # Cilium variant A
 CNI=cilium CILIUM_MODE=kpr-legacy hack/e2e/run.sh      # Cilium variant B, supported config
 CNI=cilium CILIUM_MODE=kpr hack/e2e/run.sh             # Cilium variant B, pure defaults (fails, see below)
+CNI=cilium CILIUM_MODE=kpr BPF_DIVERT=1 hack/e2e/run.sh # pure defaults with --bpf-divert=on
+CNI=cilium CILIUM_MODE=kpr CILIUM_EXTRA="--set bpf.datapathMode=netkit" BPF_DIVERT=1 hack/e2e/run.sh   # netkit
 ```
 
 Useful switches:
@@ -477,9 +500,14 @@ kind with `kubeProxyMode: none`. Common settings as in variant A, plus
 `kubeProxyReplacement=true`, `bpf.masquerade=true`,
 `k8sServiceHost=berth-control-plane`, `k8sServicePort=6443`.
 
-### Pure defaults (eBPF host routing + BPF masquerade): unsupported
+### Pure defaults (eBPF host routing + BPF masquerade): needs `--bpf-divert=on`
 
-`CILIUM_MODE=kpr`. Cilium status on a worker:
+Without the agent flag `--bpf-divert=on` this mode does not work, as described below. With it,
+it passes; see [cilium-ebpf.md](cilium-ebpf.md) (the flag implements the "tc program ... before
+Cilium's `bpf_host`" mentioned at the end of this section, but sends the packets through
+netfilter instead of keeping NAT state in BPF).
+
+`CILIUM_MODE=kpr`, no divert. Cilium status on a worker:
 
 ```
 KubeProxyReplacement:   True   [eth0 ... (Direct Routing), berth-vrf 127.0.0.1]
@@ -522,7 +550,8 @@ Why this cannot work with the netfilter design:
     unroutable pod IP;
   - it still bypasses netfilter.
 
-What would be needed for pure eBPF host routing (not implemented, by design):
+What would be needed for pure eBPF host routing without going through netfilter (not
+implemented; `--bpf-divert` takes the other way):
 - SNAT and its reverse in BPF on the egress path, in the same place as
   Cilium's BPF masquerade. That is either Cilium's own egress gateway / BPF
   NAT taught to use per-node port ranges, or a tc program of ours that runs
@@ -915,11 +944,13 @@ Measured in `kindnet-full-4`:
   announcements / BGP control plane it was not tried (Cilium as CNI, in every mode tested, with MetalLB).
   See [announcement.md](announcement.md#limitations).
 
-- **Cilium with eBPF host routing** (the KPR default) is unsupported, see
-  above. Use `bpf.hostLegacyRouting=true`.
+- **Cilium with eBPF host routing** (the KPR default, and every netkit
+  setup) needs the agent flag `--bpf-divert=on`, Linux >= 6.6 and
+  `net.ipv4.conf.all.rp_filter=0`, see [cilium-ebpf.md](cilium-ebpf.md).
+  Alternative on veth: `bpf.hostLegacyRouting=true`.
 - **Calico eBPF mode** works with `natOutgoing` enabled and the agent flag
-  `--snat-mark=0x03000000`; see [calico-ebpf.md](calico-ebpf.md) for what
-  was run.
+  `--snat-mark=0x03000000`; with `natOutgoing` disabled it also needs
+  `--bpf-divert=on`. See [calico-ebpf.md](calico-ebpf.md) for what was run.
 - **Cilium needs `sctp.enabled=true`** for SCTP, independent of berth.
 - **Pod CIDR knowledge**: the EgressNAT's `excludedCIDRs` must cover the
   CNI's real pod ranges. Watch for IPAM modes that do not use the kubeadm
