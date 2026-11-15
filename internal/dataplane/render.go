@@ -42,6 +42,10 @@ const (
 	// EIPDev is the dummy device the gateway routes egress IPs to (needed for
 	// proxy ARP; also sinks unsteered packets).
 	EIPDev = "berth-eip"
+	// DivertDev is the helper device of the tcx divert (--bpf-divert): a dummy
+	// without addresses whose ingress the BPF program redirects selected
+	// pods' packets to, so that they traverse netfilter (docs/cilium-ebpf.md).
+	DivertDev = "berth-div"
 	// TunnelDev is the collect_md ip6tnl device the gateway encapsulates with.
 	TunnelDev = "berth-tnl"
 	// TunnelHopLimit is the outer hop limit (a collect_md key with ttl 0 would
@@ -92,6 +96,9 @@ type Options struct {
 	// dataplane needs its "pre-approved" mark 0x03000000 there, see
 	// docs/calico-ebpf.md.
 	SNATMark uint32
+	// Divert: the tcx divert is enabled (--bpf-divert=on); the helper
+	// device DivertDev is part of the desired devices.
+	Divert bool
 }
 
 // DefaultOptions returns the documented defaults.
@@ -322,6 +329,18 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 		for _, fam := range []int{4, 6} {
 			d.Rules = append(d.Rules, Rule{Family: fam, Pref: VRFRulePref, IIF: VRFDev, Table: 254})
 		}
+	}
+	if opt.Divert {
+		// Diverted packets enter the stack on DivertDev with a pod's source
+		// address. The device has no IPv4 address, and the kernel's
+		// reverse-path check rejects every packet on such a device in strict
+		// and loose mode, so rp_filter must be 0 (the effective value is the
+		// maximum of conf.all and the device: the divert checks conf.all).
+		// It gets no address on purpose: CNIs (Cilium) attach their own
+		// programs to devices with addresses.
+		d.Links = append(d.Links, Link{Name: DivertDev, Kind: "dummy"})
+		sysctls["net/ipv4/conf/"+DivertDev+"/rp_filter"] = "0"
+		sysctls["net/ipv4/conf/"+DivertDev+"/forwarding"] = "1"
 	}
 	if attract {
 		d.Links = append(d.Links, Link{Name: EIPDev, Kind: "dummy"})

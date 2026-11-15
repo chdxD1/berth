@@ -6,3 +6,7 @@ coverage.*
 .vscode/
 hack/e2e/.router/
 hack/e2e/.drop-*.txt
+# BPF object and the Go file bpf2go generates for it: built by `make bpf`
+# (clang), never committed
+internal/divert/obj/*
+!internal/divert/obj/.gitkeep

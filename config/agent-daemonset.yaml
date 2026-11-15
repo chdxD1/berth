@@ -60,6 +60,9 @@ spec:
             - --metrics-bind-address=$(HOST_IP):9811
             # CNI chain plugin (docs/cni-chaining.md): off (default) | native | auto
             - --cni-chain=off
+            # tcx divert for Cilium eBPF host routing / netkit (docs/cilium-ebpf.md):
+            # off (default) | on. Uses the bpffs mount below.
+            # - --bpf-divert=on
           env:
             - name: HOST_IP
               valueFrom:
@@ -87,6 +90,14 @@ spec:
               mountPath: /host/etc/cni/net.d
             - name: cni-bin
               mountPath: /host/opt/cni/bin
+            # the host's bpffs: --bpf-divert=on pins its program, maps and
+            # tcx links under /sys/fs/bpf/berth, so that they (and the
+            # diverted traffic) survive agent restarts; with the divert off
+            # the agent only removes pins left by an earlier run.
+            # (privileged already allows bpf(2); nothing else is needed.)
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: HostToContainer
           ports:
             - name: probes
               containerPort: 9810
@@ -122,3 +133,7 @@ spec:
           hostPath:
             path: /opt/cni/bin
             type: DirectoryOrCreate
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory

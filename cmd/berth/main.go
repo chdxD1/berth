@@ -13,12 +13,14 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -27,6 +29,7 @@ import (
 	"github.com/chdxD1/berth/internal/cnichain"
 	"github.com/chdxD1/berth/internal/controller"
 	"github.com/chdxD1/berth/internal/dataplane"
+	"github.com/chdxD1/berth/internal/divert"
 )
 
 func main() {
@@ -74,6 +77,7 @@ func runAgent(args []string) error {
 	var pluginTimeout, holdTimeout time.Duration
 	var holdQueue uint
 	var holdMax int
+	var bpfDivert, bpfDivertDevs string
 	fs.StringVar(&cfg.NodeName, "node-name", os.Getenv("NODE_NAME"), "name of this node (env NODE_NAME)")
 	fs.StringVar(&cfg.Namespace, "namespace", envOr("POD_NAMESPACE", "berth-system"), "namespace for gateway leases and of the agent pod (env POD_NAMESPACE)")
 	fs.StringVar(&cfg.PodName, "pod-name", os.Getenv("POD_NAME"), "the agent's own pod, annotated with the announce mode Service egresses it steers (env POD_NAME; empty: not reported)")
@@ -104,10 +108,18 @@ func runAgent(args []string) error {
 	fs.UintVar(&holdQueue, "hold-queue-num", uint(dataplane.DefaultHoldQueue), "nfqueue number for onUnavailable: Hold (0 disables the listener: held packets are dropped)")
 	fs.DurationVar(&holdTimeout, "hold-timeout", 2*time.Second, "held packets not released within this time are dropped")
 	fs.IntVar(&holdMax, "hold-max", 1024, "maximum number of held packets (kernel queue length and agent bound); more are dropped")
+	fs.StringVar(&bpfDivert, "bpf-divert", "off", "tcx divert for CNIs whose eBPF datapath bypasses netfilter (Cilium eBPF host routing, netkit; see docs/cilium-ebpf.md): off | on. on needs Linux >= 6.6 (tcx) and the host's /sys/fs/bpf mounted; the agent does not start without them")
+	fs.StringVar(&bpfDivertDevs, "bpf-divert-devices", "", "comma-separated devices the divert program is attached to (default: the devices of the IPv4 and IPv6 default routes, re-evaluated on every resync)")
 	zo := zap.Options{Development: false}
 	zo.BindFlags(fs)
 	_ = fs.Parse(args)
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zo)))
+	if bpfDivert != "off" && bpfDivert != "on" {
+		return fmt.Errorf("invalid --bpf-divert %q (off|on)", bpfDivert)
+	}
+	if bpfDivert == "on" && dpKind != "linux" {
+		return fmt.Errorf("--bpf-divert=on needs --dataplane=linux")
+	}
 	switch chainMode {
 	case cnichain.ModeOff, cnichain.ModeNative, cnichain.ModeAuto:
 	default:
@@ -128,7 +140,13 @@ func runAgent(args []string) error {
 		return fmt.Errorf("invalid --sid-prefix %q: need an IPv6 prefix of at most /64", sidPrefix)
 	}
 	cfg.SIDPrefix = p
-	dp, err := newDataplane(dpKind, markMask, snatMark, uint16(holdQueue))
+	var devs []string
+	for _, d := range strings.Split(bpfDivertDevs, ",") {
+		if d = strings.TrimSpace(d); d != "" {
+			devs = append(devs, d)
+		}
+	}
+	dp, err := newDataplane(dpKind, markMask, snatMark, uint16(holdQueue), bpfDivert == "on", devs)
 	if err != nil {
 		return err
 	}
@@ -165,7 +183,7 @@ func runAgent(args []string) error {
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		return err
 	}
-	ctrl.Log.Info("starting agent", "node", cfg.NodeName, "dataplane", dpKind, "sidPrefix", p.String(), "cniChain", chainMode, "cniSocket", socket, "holdQueue", opts.HoldQueue)
+	ctrl.Log.Info("starting agent", "node", cfg.NodeName, "dataplane", dpKind, "sidPrefix", p.String(), "cniChain", chainMode, "cniSocket", socket, "holdQueue", opts.HoldQueue, "bpfDivert", bpfDivert)
 	return mgr.Start(ctrl.SetupSignalHandler())
 }
 
@@ -227,7 +245,7 @@ func metricsOptions(addr string, secure bool) metricsserver.Options {
 
 func durPtr(d time.Duration) *time.Duration { return &d }
 
-func newDataplane(kind, markMask, snatMark string, holdQueue uint16) (dataplane.Dataplane, error) {
+func newDataplane(kind, markMask, snatMark string, holdQueue uint16, bpfDivert bool, divertDevs []string) (dataplane.Dataplane, error) {
 	if kind != "linux" {
 		return dataplane.New(kind)
 	}
@@ -243,11 +261,36 @@ func newDataplane(kind, markMask, snatMark string, holdQueue uint16) (dataplane.
 		return nil, fmt.Errorf("invalid --snat-mark %q: %w", snatMark, err)
 	}
 	opt.SNATMark = uint32(sm)
-	return dataplane.NewLinuxWithOptions(opt)
+	opt.Divert = bpfDivert
+	l, err := dataplane.NewLinuxWithOptions(opt)
+	if err != nil {
+		return nil, err
+	}
+	if !bpfDivert {
+		// left over from a run with --bpf-divert=on: a program with stale
+		// maps must not keep diverting (nothing is loaded for this)
+		if had, err := divert.Remove(divert.DefaultPinRoot); err != nil {
+			return nil, fmt.Errorf("removing the BPF divert left by an earlier run (--bpf-divert=off): %w", err)
+		} else if had {
+			ctrl.Log.Info("removed the BPF divert left by an earlier run with --bpf-divert=on", "pins", divert.DefaultPinRoot)
+		}
+		return l, nil
+	}
+	if divert.DefaultMark&opt.MarkMask != 0 {
+		return nil, fmt.Errorf("--fwmark-mask %#x overlaps the divert mark %#x", opt.MarkMask, divert.DefaultMark)
+	}
+	d, err := divert.New(divert.Config{Devices: divertDevs, ReturnMark: opt.SNATMark, Registerer: metrics.Registry})
+	if err != nil {
+		return nil, fmt.Errorf("--bpf-divert=on: %w", err)
+	}
+	l.Divert = d
+	ctrl.Log.Info("BPF divert loaded", "pins", divert.DefaultPinRoot, "devices", divertDevs, "returnMark", fmt.Sprintf("%#x", opt.SNATMark))
+	return l, nil
 }
 
-// runCleanup removes the Linux dataplane state (nft table, routes, rules and
-// proxy entries with the agent's protocol, berth-* devices) from this host,
+// runCleanup removes the Linux dataplane state (BPF divert links and pins, nft
+// table, routes, rules and proxy entries with the agent's protocol, berth-*
+// devices) from this host,
 // and the CNI chain entry and plugin binary. It is deliberately not run on
 // agent shutdown: a restarting agent must not interrupt traffic or let pods
 // start ungated.
@@ -255,7 +298,7 @@ func runCleanup(args []string) error {
 	fs := flag.NewFlagSet("cleanup", flag.ExitOnError)
 	var doDP, doCNI bool
 	var confDir, binDir string
-	fs.BoolVar(&doDP, "dataplane", true, "remove the dataplane (nft table, routes, rules, devices)")
+	fs.BoolVar(&doDP, "dataplane", true, "remove the dataplane (BPF divert, nft table, routes, rules, devices)")
 	fs.BoolVar(&doCNI, "cni", true, "remove the berth entry from every conflist in --cni-conf-dir and the plugin from --cni-bin-dir")
 	fs.StringVar(&confDir, "cni-conf-dir", "/etc/cni/net.d", "CNI configuration directory (as seen by this process)")
 	fs.StringVar(&binDir, "cni-bin-dir", "/opt/cni/bin", "CNI binary directory (as seen by this process)")
@@ -270,6 +313,11 @@ func runCleanup(args []string) error {
 	}
 	if !doDP {
 		return nil
+	}
+	if had, err := divert.Remove(divert.DefaultPinRoot); err != nil {
+		return fmt.Errorf("BPF divert cleanup: %w", err)
+	} else if had {
+		fmt.Println("berth BPF divert detached, pins under", divert.DefaultPinRoot, "removed")
 	}
 	dp, err := dataplane.NewLinux()
 	if err != nil {

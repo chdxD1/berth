@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,19 @@ type NFT interface {
 	Apply(ctx context.Context, ops []nftOp) error
 	// Counters returns the packet counts of the table's named counters.
 	Counters(ctx context.Context) (map[string]uint64, error)
+}
+
+// Diverter programs the tcx divert (--bpf-divert, internal/divert): a BPF
+// program on the uplinks that sends selected pods' packets through the host
+// stack when the CNI's eBPF datapath would bypass netfilter.
+type Diverter interface {
+	// Sync makes the BPF maps hold m and the program run first in the tcx
+	// egress chain of every divert device. defaultDevs are the devices of the
+	// default routes (used unless the diverter has an explicit device list).
+	// It is called after the nftables table was updated (see Apply).
+	Sync(ctx context.Context, m DivertModel, defaultDevs []string) error
+	// Cleanup detaches the program and removes its pins.
+	Cleanup(ctx context.Context) error
 }
 
 // Announcer tells neighbours that this node now answers for ip on dev
@@ -73,7 +87,9 @@ type Linux struct {
 	NL       Netlink
 	CT       Conntrack
 	Announce Announcer
-	Opt      Options
+	// Divert is the tcx divert (nil: off; Opt.Divert must be set with it).
+	Divert Diverter
+	Opt    Options
 	// UsageTTL bounds how long one conntrack dump per egress IP is reused.
 	UsageTTL time.Duration
 	Now      func() time.Time
@@ -257,6 +273,23 @@ func (l *Linux) Apply(ctx context.Context, s State) error {
 	if err := l.syncNFT(ctx, d.Table); err != nil {
 		errs = append(errs, err)
 	}
+	// The divert maps follow the nftables table (docs/cilium-ebpf.md,
+	// "Update order"): a destination or pod is diverted only once its SNAT
+	// and guard rules exist, and stops being diverted only after they are
+	// gone, when the program's fail-closed check covers the gap. They are
+	// synced even if the nft update failed: diverting into a stack without
+	// the rule drops fail-closed traffic instead of leaking it.
+	if l.Divert != nil {
+		var devs []string
+		for _, dev := range []string{facts.DefaultDev4, facts.DefaultDev6} {
+			if dev != "" && !slices.Contains(devs, dev) {
+				devs = append(devs, dev)
+			}
+		}
+		if err := l.Divert.Sync(ctx, RenderDivert(s), devs); err != nil {
+			errs = append(errs, fmt.Errorf("bpf divert: %w", err))
+		}
+	}
 	if err := l.run(ctx, p.Deletes, true); err != nil {
 		errs = append(errs, err)
 	}
@@ -302,6 +335,13 @@ func (l *Linux) Cleanup(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var errs []error
+	// first: with the program gone, selected pods' traffic takes the CNI's
+	// path again before the helper device and the rules disappear
+	if l.Divert != nil {
+		if err := l.Divert.Cleanup(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("bpf divert: %w", err))
+		}
+	}
 	if err := l.syncNFT(ctx, nil); err != nil {
 		errs = append(errs, err)
 	}
