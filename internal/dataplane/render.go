@@ -87,6 +87,11 @@ type Options struct {
 	MarkMask uint32
 	// HoldQueue is the nfqueue number of the agent's hold listener.
 	HoldQueue uint16
+	// SNATMark, if non-zero, is ORed into the fwmark of every packet that
+	// leaves with an egress IP as source (after the SNAT). Calico's eBPF
+	// dataplane needs its "pre-approved" mark 0x03000000 there, see
+	// docs/calico-ebpf.md.
+	SNATMark uint32
 }
 
 // DefaultOptions returns the documented defaults.
@@ -103,6 +108,9 @@ func (o Options) validate() error {
 	}
 	if m&0xc000 != 0 {
 		return fmt.Errorf("mark mask %#x overlaps kube-proxy marks 0x4000/0x8000", m)
+	}
+	if o.SNATMark&m != 0 {
+		return fmt.Errorf("SNAT mark %#x overlaps the steering mark mask %#x", o.SNATMark, m)
 	}
 	return nil
 }
@@ -862,6 +870,27 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 	body.f(1, "# before kube-proxy / CNI masquerade (nat postrouting, srcnat)")
 	baseChain("postrouting", &nftBase{Type: "nat", Hook: nfInetPostrouting, Prio: nftPrioSrcnat - 10, Policy: nfAccept},
 		"type nat hook postrouting priority srcnat - 10; policy accept;", post)
+	if opt.SNATMark != 0 {
+		var marks []nftRule
+		for _, e := range s.Egresses {
+			for _, f := range e.Families {
+				if len(f.LocalPodIPs) == 0 && len(f.ActiveBlocks) == 0 && len(f.DrainingBlocks) == 0 {
+					continue
+				}
+				ipKw := "ip"
+				if f.Family == 6 {
+					ipKw = "ip6"
+				}
+				marks = append(marks, nftRule{
+					Text: fmt.Sprintf("%s saddr %s meta mark set meta mark and %#08x or %#08x", ipKw, f.EgressIP, ^opt.SNATMark, opt.SNATMark),
+					Exprs: slices.Concat(xNfproto(f.Family), []nftExpr{xAddr(f.Family, true), xCmp(nftCmpEq, addrBytes(f.EgressIP))},
+						xMarkSet(^opt.SNATMark, opt.SNATMark))})
+			}
+		}
+		body.f(1, "# after the nat hook: packets leaving with an egress IP as source get the configured mark (--snat-mark)")
+		baseChain("snat_mark", &nftBase{Type: "filter", Hook: nfInetPostrouting, Prio: nftPrioSrcnat + 10, Policy: nfAccept},
+			"type filter hook postrouting priority srcnat + 10; policy accept;", marks)
+	}
 
 	var rules []nftRule
 	remoteByName := map[string]RemoteNode{}

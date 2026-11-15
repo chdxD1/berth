@@ -68,7 +68,7 @@ func envOr(key, def string) string {
 func runAgent(args []string) error {
 	cfg := agent.DefaultConfig()
 	fs := flag.NewFlagSet("agent", flag.ExitOnError)
-	var sidPrefix, dpKind, metricsAddr, probeAddr, markMask string
+	var sidPrefix, dpKind, metricsAddr, probeAddr, markMask, snatMark string
 	var metricsSecure bool
 	var chainMode, confDir, binDir, pluginSrc, socket, entrySocket, regDir, failPolicy string
 	var pluginTimeout, holdTimeout time.Duration
@@ -81,6 +81,7 @@ func runAgent(args []string) error {
 	fs.StringVar(&dpKind, "dataplane", "fake", "dataplane implementation: fake|linux")
 	fs.StringVar(&markMask, "fwmark-mask", fmt.Sprintf("%#x", dataplane.DefaultMarkMask),
 		"contiguous fwmark mask reserved for gateway steering (must not overlap marks used by kube-proxy/CNI)")
+	fs.StringVar(&snatMark, "snat-mark", "0", "fwmark bits set on packets that leave with an egress IP as source (0: none). Calico's eBPF dataplane needs 0x03000000, see docs/calico-ebpf.md")
 	fs.DurationVar(&cfg.SyncPeriod, "sync-period", cfg.SyncPeriod, "periodic sync interval")
 	fs.DurationVar(&cfg.ResyncPeriod, "resync-period", cfg.ResyncPeriod, "force a dataplane Apply at least this often")
 	fs.Float64Var(&cfg.GrowThreshold, "grow-threshold", cfg.GrowThreshold, "claim another block when usage/capacity of active blocks reaches this")
@@ -127,7 +128,7 @@ func runAgent(args []string) error {
 		return fmt.Errorf("invalid --sid-prefix %q: need an IPv6 prefix of at most /64", sidPrefix)
 	}
 	cfg.SIDPrefix = p
-	dp, err := newDataplane(dpKind, markMask, uint16(holdQueue))
+	dp, err := newDataplane(dpKind, markMask, snatMark, uint16(holdQueue))
 	if err != nil {
 		return err
 	}
@@ -226,7 +227,7 @@ func metricsOptions(addr string, secure bool) metricsserver.Options {
 
 func durPtr(d time.Duration) *time.Duration { return &d }
 
-func newDataplane(kind, markMask string, holdQueue uint16) (dataplane.Dataplane, error) {
+func newDataplane(kind, markMask, snatMark string, holdQueue uint16) (dataplane.Dataplane, error) {
 	if kind != "linux" {
 		return dataplane.New(kind)
 	}
@@ -237,6 +238,11 @@ func newDataplane(kind, markMask string, holdQueue uint16) (dataplane.Dataplane,
 		return nil, fmt.Errorf("invalid --fwmark-mask %q: %w", markMask, err)
 	}
 	opt.MarkMask = uint32(m)
+	sm, err := strconv.ParseUint(snatMark, 0, 32)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --snat-mark %q: %w", snatMark, err)
+	}
+	opt.SNATMark = uint32(sm)
 	return dataplane.NewLinuxWithOptions(opt)
 }
 

@@ -191,6 +191,25 @@ func describe(d Desired) string {
 	return b.String()
 }
 
+// --snat-mark: a postrouting chain after the nat hook marks what leaves with
+// an egress IP as source (Calico eBPF, docs/calico-ebpf.md).
+func TestRenderSNATMark(t *testing.T) {
+	opt := DefaultOptions()
+	opt.SNATMark = 0x03000000
+	d, err := Render(Normalize(stateSource()), opt, testFacts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "snat_mark.nft", d.NFT)
+	if strings.Contains(render(t, stateSource()).NFT, "snat_mark") {
+		t.Fatal("no mark chain without the option")
+	}
+	opt.SNATMark = 0x10
+	if opt.validate() == nil {
+		t.Fatal("a SNAT mark inside the steering mask must be rejected")
+	}
+}
+
 func itoa(i int) string { return strconv.Itoa(i) }
 
 func TestRenderGolden(t *testing.T) {
