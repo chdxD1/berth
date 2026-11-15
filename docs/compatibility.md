@@ -916,8 +916,10 @@ Measured in `kindnet-full-4`:
   See [announcement.md](announcement.md#limitations).
 
 - **Cilium with eBPF host routing** (the KPR default) is unsupported, see
-  above. Use `bpf.hostLegacyRouting=true`. Calico eBPF mode is expected to be
-  in the same class (not run).
+  above. Use `bpf.hostLegacyRouting=true`.
+- **Calico eBPF mode** works with `natOutgoing` enabled and the agent flag
+  `--snat-mark=0x03000000`; see [calico-ebpf.md](calico-ebpf.md) for what
+  was run.
 - **Cilium needs `sctp.enabled=true`** for SCTP, independent of berth.
 - **Pod CIDR knowledge**: the EgressNAT's `excludedCIDRs` must cover the
   CNI's real pod ranges. Watch for IPAM modes that do not use the kubeadm

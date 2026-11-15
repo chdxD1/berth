@@ -82,8 +82,8 @@ it no longer needs.
 - **Coil-style private-range fallback**: with destination `0.0.0.0/0`, `10.0.0.0/8` is still routed
   normally, unless a more specific destination such as `10.1.0.0/24` says otherwise. The bypass list is
   configurable per egress. See [docs/destinations.md](docs/destinations.md).
-- **Live changes**: editing destinations takes effect in under a second without touching established
-  flows or port blocks.
+- **Live changes**: editing destinations takes effect in under a second without touching port blocks.
+  Connections to a destination that was removed are cut; all others continue.
 - **Leak protection**: traffic without a port assignment is dropped or held, never sent with the wrong
   source. An optional chained CNI plugin installs a pod's rules *before* its containers start.
   See [docs/leak-protection.md](docs/leak-protection.md) and [docs/cni-chaining.md](docs/cni-chaining.md).
@@ -169,6 +169,7 @@ matrix, dynamic allocation, destinations, leak protection, gateway failover, res
 |---|---|
 | kindnet + kube-proxy | passes |
 | Calico (iptables data plane) | passes |
+| Calico eBPF data plane, `natOutgoing` enabled, agent flag `--snat-mark=0x03000000` | passes the groups that were run (protocol matrix, destinations, ICMP errors, bulk); see [docs/calico-ebpf.md](docs/calico-ebpf.md) |
 | Cilium with kube-proxy | passes |
 | Cilium, kube-proxy replacement, `bpf.hostLegacyRouting=true` | passes |
 | Cilium, kube-proxy replacement, eBPF host routing (its default) | **does not work** |
@@ -182,8 +183,11 @@ Exact versions, counts and required settings are in [docs/compatibility.md](docs
 
 ## Limitations
 
-- **Cilium eBPF host routing and Calico eBPF mode are not supported.** Berth's NAT is netfilter-based,
-  and those data paths bypass netfilter for pod traffic.
+- **Cilium eBPF host routing is not supported.** Berth's NAT is netfilter-based, and that data path
+  bypasses netfilter for pod traffic. A proof of concept that diverts selected flows back into
+  netfilter is described in [docs/cilium-ebpf.md](docs/cilium-ebpf.md).
+- **Calico eBPF needs `natOutgoing` enabled on the pools and the agent flag `--snat-mark=0x03000000`**;
+  with `natOutgoing` disabled it bypasses netfilter as well. See [docs/calico-ebpf.md](docs/calico-ebpf.md).
 - **An IPv6 underlay between nodes is required**, also for IPv4-only egress IPs.
 - **Announce mode `Builtin`: one active gateway per egress**, on a shared layer-2 segment. For several
   receiving nodes (BGP ECMP) or routed networks use announce mode `Service`, which needs a load-balancer
