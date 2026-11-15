@@ -9,6 +9,8 @@
 #   ONLY="matrix dest restart"      # run only these groups (alloc matrix negative icmperr bulk failover dest leak metrics restart
 #                                   #   svc-l2 svc-switch svc-bgp svc-drop svc-kubevip; see announce.sh)
 #   CHAIN=auto|native|off           # CNI chain plugin installation (default: native for Cilium, else auto)
+#   BPF_DIVERT=1                    # start the agents with --bpf-divert=on (tcx divert; Cilium eBPF host
+#                                   #   routing, netkit, Calico eBPF without natOutgoing; docs/cilium-ebpf.md)
 #
 # Groups of checks (PASS/FAIL/XFAIL per check, summary table at the end, exit 1
 # on any FAIL): alloc, matrix, negative, icmperr, bulk, failover, dest
@@ -68,7 +70,7 @@ build_images() {
   if [ "${PREBUILT:-0}" = 1 ]; then
     log "building $IMG from a host-built binary"
     local ctx; ctx=$(mktemp -d)
-    (cd "$ROOT" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ctx/berth" ./cmd/berth &&
+    (cd "$ROOT" && make -s bpf && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ctx/berth" ./cmd/berth &&
       CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ctx/berth-cni" ./cmd/berth-cni) || die "go build failed"
     cp "$HERE/Dockerfile.prebuilt" "$ctx/Dockerfile"
     d build -q --network host -t "$IMG" "$ctx" >/dev/null || die "image build failed"
@@ -862,6 +864,27 @@ phase_restart() {
   rs_scenario "all at once" rollout_all "${all[@]}"
 }
 
+# BPF_DIVERT=1: the divert program is pinned and attached on every node's
+# uplink, it diverted the selected pods' traffic, and the agents never had to
+# re-attach it (nothing got in front of it, also not across the CNI restarts
+# of group restart).
+phase_divert() {
+  local g=divert n m piece dv rt ld nh ra
+  log "group $g: tcx divert state on every node (--bpf-divert=on)"
+  for n in "$CP" "${WORKERS[@]}"; do
+    piece=$(nsh "$n" "ls /sys/fs/bpf/berth/links 2>/dev/null" | xargs)
+    check $g "$n: divert link pinned on ${NODE_DEV[$n]}" "pinned links: [$piece]" grep -qw -- "${NODE_DEV[$n]}" <<<"$piece"
+    m=$(nx "$n" curl -s -m 5 "http://${NODE_IP4[$n]}:9811/metrics")
+    dv=$(awk '/^berth_divert_diverted_packets_total/{s+=$2} END{printf "%d", s}' <<<"$m")
+    rt=$(awk '/^berth_divert_returned_packets_total/{printf "%d", $2}' <<<"$m")
+    ld=$(awk '/^berth_divert_leak_drops_total/{printf "%d", $2}' <<<"$m")
+    nh=$(awk '/^berth_divert_no_helper_drops_total/{printf "%d", $2}' <<<"$m")
+    ra=$(awk '/^berth_divert_reattachments_total/{s+=$2} END{printf "%d", s}' <<<"$m")
+    check $g "$n: selected pods' packets were diverted" "diverted $dv, returned $rt, leak drops $ld, no-helper drops $nh" test "${dv:-0}" -gt 0
+    check $g "$n: no re-attachment was needed" "berth_divert_reattachments_total $ra" test "${ra:-x}" = 0
+  done
+}
+
 dump_debug() {
   log "debug: agents' last log lines"
   kc -n "$SYS_NS" logs -l app.kubernetes.io/name=berth-agent --tail=5 --prefix 2>&1 | tail -30
@@ -922,6 +945,7 @@ main() {
   want svc-bgp && phase_svc_bgp
   want svc-drop && phase_svc_drop
   want svc-kubevip && phase_svc_kubevip
+  [ "${BPF_DIVERT:-0}" = 1 ] && phase_divert
   check final "no overlapping blocks at the end" "" no_overlaps
   agent_errors_snapshot
   local errs=${OLD_AGENT_ERRORS:-0} p

@@ -16,8 +16,8 @@
 #   CNI=cilium CILIUM_MODE=kubeproxy  Cilium, kube-proxy kept (kubeProxyReplacement=false),
 #                                     default tunnel routing, iptables masquerade v4+v6
 #   CNI=cilium CILIUM_MODE=kpr        Cilium kube-proxy replacement (no kube-proxy), BPF
-#                                     masquerade, default (eBPF) host routing  -> unsupported,
-#                                     see docs/compatibility.md
+#                                     masquerade, default (eBPF) host routing  -> needs the agent
+#                                     flag --bpf-divert=on (BPF_DIVERT=1), see docs/cilium-ebpf.md
 #   CNI=cilium CILIUM_MODE=kpr-legacy as kpr, plus bpf.hostLegacyRouting=true (supported)
 #   CILIUM_EXTRA="--set a=b ..."      extra arguments for `cilium install` (e.g.
 #                                     "--set sctp.enabled=false" to see Cilium's default SCTP drop)

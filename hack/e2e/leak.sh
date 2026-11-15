@@ -278,7 +278,9 @@ agent_chain() {
   local extra='[]'
   # Calico eBPF: berth-SNATed packets carry Calico's "pre-approved" mark (docs/calico-ebpf.md)
   [ "${CALICO_MODE:-}" = bpf ] && [ "${CALICO_SNAT_MARK:-1}" = 1 ] && extra='["--snat-mark=0x03000000"]'
-  args=$(kc -n "$SYS_NS" get ds berth-agent -o json | jq -c --arg m "--cni-chain=$1" --argjson x "$extra" '[.spec.template.spec.containers[0].args[] | select((startswith("--cni-chain=") or startswith("--snat-mark="))|not)] + [$m] + $x')
+  # BPF_DIVERT=1: tcx divert for eBPF datapaths that bypass netfilter (docs/cilium-ebpf.md)
+  [ "${BPF_DIVERT:-0}" = 1 ] && extra=$(jq -c '. + ["--bpf-divert=on"]' <<<"$extra")
+  args=$(kc -n "$SYS_NS" get ds berth-agent -o json | jq -c --arg m "--cni-chain=$1" --argjson x "$extra" '[.spec.template.spec.containers[0].args[] | select((startswith("--cni-chain=") or startswith("--snat-mark=") or startswith("--bpf-divert"))|not)] + [$m] + $x')
   kc -n "$SYS_NS" patch ds berth-agent --type=json -p "[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":$args}]" >/dev/null
   kc -n "$SYS_NS" rollout status ds/berth-agent --timeout=180s >/dev/null
 }
