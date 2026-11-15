@@ -275,7 +275,10 @@ chain_active_file() { nsh "$1" 'ls /etc/cni/net.d | grep -E "\.(conf|conflist|js
 # agent_chain <off|native|auto>: set --cni-chain and roll the agents
 agent_chain() {
   local args
-  args=$(kc -n "$SYS_NS" get ds berth-agent -o json | jq -c --arg m "--cni-chain=$1" '[.spec.template.spec.containers[0].args[] | select(startswith("--cni-chain=")|not)] + [$m]')
+  local extra='[]'
+  # Calico eBPF: berth-SNATed packets carry Calico's "pre-approved" mark (docs/calico-ebpf.md)
+  [ "${CALICO_MODE:-}" = bpf ] && [ "${CALICO_SNAT_MARK:-1}" = 1 ] && extra='["--snat-mark=0x03000000"]'
+  args=$(kc -n "$SYS_NS" get ds berth-agent -o json | jq -c --arg m "--cni-chain=$1" --argjson x "$extra" '[.spec.template.spec.containers[0].args[] | select((startswith("--cni-chain=") or startswith("--snat-mark="))|not)] + [$m] + $x')
   kc -n "$SYS_NS" patch ds berth-agent --type=json -p "[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":$args}]" >/dev/null
   kc -n "$SYS_NS" rollout status ds/berth-agent --timeout=180s >/dev/null
 }

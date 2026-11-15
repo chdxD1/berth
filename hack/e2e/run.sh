@@ -52,7 +52,7 @@ nodes:
 - role: worker
 - role: worker
 EOF
-    log "creating dual-stack kind cluster $CLUSTER (CNI=$CNI${CILIUM_MODE:+ CILIUM_MODE=$CILIUM_MODE})"
+    log "creating dual-stack kind cluster $CLUSTER (CNI=$CNI${CILIUM_MODE:+ CILIUM_MODE=$CILIUM_MODE}${CALICO_MODE:+ CALICO_MODE=$CALICO_MODE})"
     kindc create cluster --config "$cfg" --wait 0s || die "kind create cluster failed"
   fi
   kindc export kubeconfig --name "$CLUSTER" --kubeconfig "$KCFG" >/dev/null 2>&1
@@ -386,8 +386,14 @@ phase_negative() {
     src=cilium-bpf-ct
     ct=$(kc -n kube-system exec "$(cilium_pod "$W1")" -c cilium-agent -- cilium-dbg bpf ct list global 2>/dev/null | grep -E "^UDP OUT $ip:[0-9]+ -> [0-9.]+:53 ")
   fi
+  if [ -z "$ct" ] && [ "$CALICO_MODE" = bpf ]; then
+    # Calico eBPF: the ClusterIP is translated in BPF (no netfilter entry);
+    # entry "UDP <pod>:<port> -> <clusterIP>:53 -> <backend>:53"
+    src=calico-bpf-ct
+    ct=$(kc -n calico-system exec "$(kc -n calico-system get pod -l k8s-app=calico-node --field-selector spec.nodeName="$W1" -o name)" -c calico-node -- calico component node bpf conntrack dump 2>/dev/null | grep -E "^UDP $ip:[0-9]+ -> [0-9.]+:53 ")
+  fi
   if echo "$out" | grep -q "Address.*$(kc get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}')" &&
-     { echo "$ct" | grep -q "dst=$ip " || echo "$ct" | grep -q "^UDP OUT $ip:.*NatPort=0"; } && ! echo "$ct" | grep -q "$EIP4"; then ok=1; fi
+     { echo "$ct" | grep -q "dst=$ip " || echo "$ct" | grep -q "^UDP OUT $ip:.*NatPort=0" || echo "$ct" | grep -qE "^UDP $ip:[0-9]+ -> [0-9.]+:53 -> [0-9.]+:53 "; } && ! echo "$ct" | grep -q "$EIP4"; then ok=1; fi
   check $g "selected pod -> kube-dns resolves, not NATed" "nslookup/$src: $(echo "$ct" | head -1 | cut -c1-160)" test "$ok" = 1
 }
 

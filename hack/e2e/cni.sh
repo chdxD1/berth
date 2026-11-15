@@ -4,6 +4,15 @@
 #   CNI=kindnet                       kind's default CNI (+ kube-proxy, iptables mode)
 #   CNI=calico                        Calico (tigera-operator), iptables dataplane, kube-proxy,
 #                                     dual-stack pools (VXLANCrossSubnet) with natOutgoing
+#   CNI=calico CALICO_MODE=bpf        as above, but Calico's eBPF dataplane (linuxDataplane: BPF),
+#                                     no kube-proxy, kubernetes-services-endpoint ConfigMap ->
+#                                     control-plane node:6443 (see docs/calico-ebpf.md)
+#   CALICO_FELIX='{"bpfX": ...}'      JSON merged into FelixConfiguration default after install
+#   CALICO_NAT_OUTGOING=Enabled|Disabled  natOutgoing of both pools (default Enabled)
+#   CALICO_SNAT_MARK=0               (bpf) do NOT start the agents with --snat-mark=0x03000000
+#                                     (Calico's "pre-approved" mark on berth-SNATed packets;
+#                                     without it replies to pods on the gateway node are
+#                                     lost, docs/calico-ebpf.md)
 #   CNI=cilium CILIUM_MODE=kubeproxy  Cilium, kube-proxy kept (kubeProxyReplacement=false),
 #                                     default tunnel routing, iptables masquerade v4+v6
 #   CNI=cilium CILIUM_MODE=kpr        Cilium kube-proxy replacement (no kube-proxy), BPF
@@ -21,6 +30,9 @@ CALICO_VERSION=${CALICO_VERSION:-v3.33.0}
 CILIUM_VERSION=${CILIUM_VERSION:-1.20.4}
 CILIUM_MODE=${CILIUM_MODE:-kubeproxy}
 [ "$CNI" = cilium ] || CILIUM_MODE=
+CALICO_MODE=${CALICO_MODE:-iptables}
+[ "$CNI" = calico ] || CALICO_MODE=
+CALICO_NAT_OUTGOING=${CALICO_NAT_OUTGOING:-Enabled}
 
 # How the berth CNI chain plugin is installed (docs/cni-chaining.md):
 #   auto   the agent appends it to the active conflist (kindnet, Calico operator)
@@ -59,7 +71,9 @@ kind_networking_extra() {
   [ -n "$KUBE_PROXY_MODE" ] && echo "  kubeProxyMode: $KUBE_PROXY_MODE"
   case "$CNI" in
     kindnet) echo "  disableDefaultCNI: false" ;;
-    calico) echo "  disableDefaultCNI: true" ;;
+    calico)
+      echo "  disableDefaultCNI: true"
+      [ "$CALICO_MODE" = bpf ] && echo "  kubeProxyMode: none" ;;
     cilium)
       echo "  disableDefaultCNI: true"
       case "$CILIUM_MODE" in kpr*) echo "  kubeProxyMode: none" ;; esac ;;
@@ -78,7 +92,7 @@ install_cni() {
 cni_describe() {
   case "$CNI" in
     kindnet) echo "kindnet ($(kc -n kube-system get ds kindnet -o jsonpath='{.spec.template.spec.containers[0].image}'))" ;;
-    calico) echo "calico $CALICO_VERSION ($(kc get installation default -o jsonpath='{.status.calicoVersion}' 2>/dev/null)), dataplane $(kc get installation default -o jsonpath='{.spec.calicoNetwork.linuxDataplane}' 2>/dev/null)" ;;
+    calico) echo "calico $CALICO_VERSION ($(kc get installation default -o jsonpath='{.status.calicoVersion}' 2>/dev/null)), dataplane $(kc get installation default -o jsonpath='{.spec.calicoNetwork.linuxDataplane}' 2>/dev/null), natOutgoing $CALICO_NAT_OUTGOING, felix $(kc get felixconfigurations.crd.projectcalico.org default -o json 2>/dev/null | jq -c '.spec | with_entries(select(.key|test("^bpf")))')" ;;
     cilium) echo "cilium $CILIUM_VERSION mode=$CILIUM_MODE ($(kc -n kube-system get cm cilium-config -o json | jq -r '.data | "kube-proxy-replacement=\(.["kube-proxy-replacement"]) enable-bpf-masquerade=\(.["enable-bpf-masquerade"]) enable-host-legacy-routing=\(.["enable-host-legacy-routing"] // "unset") routing-mode=\(.["routing-mode"]) ipam=\(.ipam)"'))" ;;
   esac
 }
@@ -91,10 +105,23 @@ install_calico() {
   discover_cidrs
   local v4 v6 c
   for c in $POD_CIDRS; do if [[ $c == *:* ]]; then v6=$c; else v4=$c; fi; done
-  log "installing Calico $CALICO_VERSION (tigera-operator), pools $v4 $v6, natOutgoing, iptables dataplane"
+  local dp
+  case "$CALICO_MODE" in iptables) dp=Iptables ;; bpf) dp=BPF ;; *) die "unknown CALICO_MODE=$CALICO_MODE (iptables|bpf)" ;; esac
+  log "installing Calico $CALICO_VERSION (tigera-operator), pools $v4 $v6, natOutgoing $CALICO_NAT_OUTGOING, dataplane $dp"
   kc apply --server-side -f "$base/operator-crds.yaml" >/dev/null || die "calico CRDs"
   kc apply --server-side -f "$base/tigera-operator.yaml" >/dev/null || die "tigera-operator"
   kc wait --for=condition=Established crd/installations.operator.tigera.io --timeout=60s >/dev/null
+  if [ "$CALICO_MODE" = bpf ]; then
+    # eBPF dataplane, manual path of "Enable the eBPF dataplane": Calico talks
+    # to the API server directly (no kube-proxy, so no ClusterIP before Calico
+    # runs). kind: the control-plane node's address, port 6443.
+    local api
+    api=$(d inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CLUSTER-control-plane")
+    [ -n "$api" ] || die "control-plane address not found"
+    kc -n tigera-operator create configmap kubernetes-services-endpoint \
+      --from-literal=KUBERNETES_SERVICE_HOST="$api" --from-literal=KUBERNETES_SERVICE_PORT=6443 \
+      --dry-run=client -o yaml | kc apply -f - >/dev/null || die "kubernetes-services-endpoint"
+  fi
   # Only the Installation: no APIServer, Goldmane or Whisker (memory).
   kc apply -f - >/dev/null <<EOF || die "calico Installation"
 apiVersion: operator.tigera.io/v1
@@ -103,15 +130,26 @@ metadata:
   name: default
 spec:
   calicoNetwork:
-    linuxDataplane: Iptables
+    linuxDataplane: $dp
     nodeAddressAutodetectionV4: {kubernetes: NodeInternalIP}
     nodeAddressAutodetectionV6: {kubernetes: NodeInternalIP}
     ipPools:
-    - {name: default-ipv4-ippool, cidr: $v4, blockSize: 26, encapsulation: VXLANCrossSubnet, natOutgoing: Enabled, nodeSelector: all()}
-    - {name: default-ipv6-ippool, cidr: $v6, blockSize: 122, encapsulation: VXLANCrossSubnet, natOutgoing: Enabled, nodeSelector: all()}
+    - {name: default-ipv4-ippool, cidr: $v4, blockSize: 26, encapsulation: VXLANCrossSubnet, natOutgoing: $CALICO_NAT_OUTGOING, nodeSelector: all()}
+    - {name: default-ipv6-ippool, cidr: $v6, blockSize: 122, encapsulation: VXLANCrossSubnet, natOutgoing: $CALICO_NAT_OUTGOING, nodeSelector: all()}
 EOF
   wait_until 600 '[ "$(kc get tigerastatus calico -o jsonpath="{.status.conditions[?(@.type==\"Available\")].status}")" = True ]' ||
     die "calico not available: $(kc get tigerastatus 2>&1 | tail -3)"
+  kc -n calico-system rollout status ds/calico-node --timeout=300s >/dev/null || die "calico-node not ready"
+  calico_felix_apply
+}
+# CALICO_FELIX: JSON object merged into FelixConfiguration "default" (created by
+# the operator), e.g. '{"bpfHostConntrackBypass":false}'
+calico_felix_apply() {
+  [ -n "${CALICO_FELIX:-}" ] || return 0
+  wait_until 120 'kc get felixconfigurations.crd.projectcalico.org default' || die "no FelixConfiguration default"
+  log "FelixConfiguration default += $CALICO_FELIX"
+  kc patch felixconfigurations.crd.projectcalico.org default --type merge -p "{\"spec\":$CALICO_FELIX}" >/dev/null || die "felix patch"
+  sleep 10
   kc -n calico-system rollout status ds/calico-node --timeout=300s >/dev/null || die "calico-node not ready"
 }
 
