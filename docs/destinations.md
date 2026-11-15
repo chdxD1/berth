@@ -129,6 +129,11 @@ for IPv6 (NOTES.md); this design does not use it.
 
 Edits to `destinations`, `bypassCIDRs` and `excludedCIDRs` are picked up by every
 agent through its EgressNAT watch and re-render the table (updated in place in one
-transaction, skipped if the live table already equals the rendered one). Established flows keep their conntrack
-NAT mapping, so they survive. No PortBlock is created, deleted or changed:
+transaction, skipped if the live table already equals the rendered one). Flows that are
+translated to the egress IP but that the new rules would no longer send through it (the destination
+was removed, became excluded or bypassed, moved to another egress, or the pod is no longer selected)
+are deleted from conntrack right after the table update, so they end instead of using the egress
+indefinitely. Their next packet is handled like a new connection to that destination. Flows the
+new rules still cover are not touched. The deletions are counted in
+`berth_conntrack_flushes_total{reason="stale"}`. No PortBlock is created, deleted or changed:
 they depend on the egress IPs, the port range and the block size, not on destinations.

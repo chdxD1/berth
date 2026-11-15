@@ -82,6 +82,11 @@ type ConntrackCleaner interface {
 	// FlushEgress deletes the flows of pod NATed to one of eips (pod deleted:
 	// a later pod with the same address must not inherit them).
 	FlushEgress(ctx context.Context, pod netip.Addr, eips []netip.Addr) (int, error)
+	// FlushStale deletes the flows NATed to eip for which stale(original
+	// source, original destination) is true (the destination was removed
+	// from the egress, or the pod is not selected any more: such flows must
+	// not go on using the egress IP).
+	FlushStale(ctx context.Context, eip netip.Addr, stale func(src, dst netip.Addr) bool) (int, error)
 }
 
 // CounterReader is implemented by dataplanes with named packet counters.
@@ -132,5 +137,29 @@ func (l *Linux) FlushEgress(ctx context.Context, pod netip.Addr, eips []netip.Ad
 	l.mu.Lock()
 	l.ctCache = nil
 	l.mu.Unlock()
+	return n, err
+}
+
+// FlushStale implements ConntrackCleaner. It returns the number of entries
+// deleted.
+func (l *Linux) FlushStale(ctx context.Context, eip netip.Addr, stale func(src, dst netip.Addr) bool) (int, error) {
+	eip = eip.Unmap()
+	var victims []ctFlow
+	_, err := l.CT.Dump(ctx, ctFilter{Family: famOf(eip), ReplyDst: eip}, func(fl *ctFlow) {
+		// OrigSrc == eip: a flow the address' holder originated, not a NATed one
+		if !fl.OrigSrc.IsValid() || !fl.OrigDst.IsValid() || fl.OrigSrc == eip || !stale(fl.OrigSrc, fl.OrigDst) {
+			return
+		}
+		victims = append(victims, fl.detach())
+	})
+	if err != nil {
+		return 0, err
+	}
+	n, err := l.CT.Delete(ctx, victims)
+	if n > 0 {
+		l.mu.Lock()
+		l.ctCache = nil
+		l.mu.Unlock()
+	}
 	return n, err
 }

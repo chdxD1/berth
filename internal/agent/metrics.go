@@ -40,7 +40,7 @@ var (
 	}, []string{"egress", "family", "result"})
 	conntrackFlushed = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "berth_conntrack_flushes_total",
-		Help: "conntrack deletions for pod addresses: leaked (flows that left un-NATed before the pod's rules existed), deleted (flows of a deleted pod NATed to an egress IP).",
+		Help: "conntrack deletions for pod addresses: leaked (flows that left un-NATed before the pod's rules existed), deleted (flows of a deleted pod NATed to an egress IP), stale (flows NATed to an egress IP whose destination or pod the egress does not cover any more).",
 	}, []string{"reason"})
 	chainReasserts = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "berth_cni_chain_reasserts_total",
@@ -62,7 +62,7 @@ func init() {
 			cniRequests.WithLabelValues(c, r)
 		}
 	}
-	for _, r := range []string{"leaked", "deleted"} {
+	for _, r := range []string{"leaked", "deleted", "stale"} {
 		conntrackFlushed.WithLabelValues(r)
 	}
 }

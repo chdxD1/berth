@@ -129,7 +129,7 @@ func (r *Reconciler) conntrackHygiene(ctx context.Context, prev dataplane.State,
 			continue
 		}
 		if _, alive := owner[ip]; alive {
-			continue // still running, merely not selected any more: established flows keep their NAT
+			continue // still running, merely not selected any more: handled by the stale sweep below
 		}
 		var eips []netip.Addr
 		for a := range stateEIPs(prev) {
@@ -145,6 +145,48 @@ func (r *Reconciler) conntrackHygiene(ctx context.Context, prev dataplane.State,
 			conntrackFlushed.WithLabelValues("deleted").Add(float64(n))
 		}
 	}
+	// destinations, exclusions, bypass ranges or the selection changed (or the
+	// agent just started and does not know what changed meanwhile): flows NATed
+	// to an egress IP that the current rules would not NAT to it any more are
+	// deleted, so removing a destination ends the traffic through the egress
+	// instead of letting established flows use it indefinitely.
+	if prevValid && dataplane.Equal(resolutionInputs(prev), resolutionInputs(cur)) {
+		return
+	}
+	known := now4
+	for ip := range before {
+		known[ip] = true
+	}
+	for eip := range ours {
+		n, err := cc.FlushStale(ctx, eip, func(src, dst netip.Addr) bool {
+			if !known[src] {
+				return false
+			}
+			res := dataplane.Resolve(cur, src, dst)
+			return res.Egress == "" || res.EgressIP != eip
+		})
+		if err != nil {
+			logger.Info("conntrack sweep of flows that are not NATed any more failed", "egressIP", eip.String(), "error", err.Error())
+		}
+		if n > 0 {
+			conntrackFlushed.WithLabelValues("stale").Add(float64(n))
+			logger.Info("deleted flows whose destination or pod is not NATed by the egress any more", "egressIP", eip.String(), "flows", n)
+		}
+	}
+}
+
+// resolutionInputs keeps the parts of s the destination resolution depends on.
+func resolutionInputs(s dataplane.State) dataplane.State {
+	out := dataplane.State{}
+	for _, e := range s.Egresses {
+		ne := dataplane.EgressState{Name: e.Name}
+		for _, f := range e.Families {
+			ne.Families = append(ne.Families, dataplane.FamilyState{Family: f.Family, EgressIP: f.EgressIP, LocalPodIPs: f.LocalPodIPs,
+				ExcludedCIDRs: f.ExcludedCIDRs, Destinations: f.Destinations, BypassCIDRs: f.BypassCIDRs})
+		}
+		out.Egresses = append(out.Egresses, ne)
+	}
+	return out
 }
 
 // observeCounters turns the guard's nft counters into metrics, a log line and

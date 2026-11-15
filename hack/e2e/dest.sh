@@ -151,6 +151,14 @@ dest_session_ok() { # pod f since
   [ "$alive" = alive ] && [ "$ports" = 1 ] && (( ${last_ts:-0} > $3 ))
 }
 
+# session cut: dead, or no progress after <until>
+dest_session_cut() { # pod f until
+  local st alive ports last_ts
+  st=$(longlived_status "$1" "$2"); read -r alive ports last_ts _ <<<"$st"
+  echo "    session $1 v$2: $st" >&2
+  [ "$alive" = dead ] || (( ${last_ts:-0} <= $3 ))
+}
+
 phase_dest() {
   local g=dest S=$W1 p=dpod-ab p1=dpod-a f t0 t1 v4s v6s
   local NET4=$KIND_NET4 NET6=$KIND_NET6
@@ -204,8 +212,8 @@ phase_dest() {
   dest_proto "coil: after removal" "$p" "$S" WORLD node icmp
   sleep 4
   for f in 4 6; do
-    check $g "coil: established TCP v$f session survives the removal" "$(longlived_status "$p" "$f") (removal at $t_rm)" \
-      dest_session_ok "$p" "$f" "$((t_rm + 3))"
+    check $g "coil: established TCP v$f session through the egress ends with the removal" "$(longlived_status "$p" "$f") (removal at $t_rm)" \
+      dest_session_cut "$p" "$f" "$((t_rm + 3))"
     local gap; gap=$(kcn exec "$p" -- awk 'NR>1 && $1-q>m {m=$1-q} {q=$1} END{print m+0}' /tmp/ll$f.log)
     echo "    session v$f: longest echo gap ${gap}s"
   done

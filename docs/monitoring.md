@@ -172,7 +172,7 @@ series can be larger than `ports_in_use`.
 | `berth_hold_release_seconds` | histogram | - | Time a held packet waited until it was released. |
 | `berth_cni_requests_total` | counter | command, result | CNI requests handled by the agent. `result` is `ok`, `error` or (new) `timeout`: the agent answered 503 because the dataplane did not cover the pod in time. |
 | `berth_cni_add_seconds` | histogram | - | Time a CNI ADD of a selected pod waited for the dataplane. |
-| `berth_conntrack_flushes_total` | counter | reason | conntrack entries deleted for pod addresses (`leaked`: left un-NATed before the pod's rules existed, `deleted`: NATed flows of a removed pod). |
+| `berth_conntrack_flushes_total` | counter | reason | conntrack entries deleted for pod addresses (`leaked`: left un-NATed before the pod's rules existed, `deleted`: NATed flows of a removed pod, `stale`: NATed flows whose destination or pod the egress no longer covers). |
 | `berth_cni_chain_reasserts_total` | counter | - | Re-asserts of the berth entry in the CNI conflist. |
 | `berth_cni_chain_gap_seconds` | histogram | - | Time between a rewrite of the conflist and the re-assert. |
 

@@ -25,7 +25,10 @@ type Fake struct {
 	// recorded ConntrackCleaner calls and settable counters
 	Leaked      []netip.Addr
 	EgressFlush []netip.Addr
-	counters    map[string]uint64
+	StaleFlush  []netip.Addr
+	// StaleProbe, if set, is called with the stale predicate of every FlushStale
+	StaleProbe func(eip netip.Addr, stale func(src, dst netip.Addr) bool)
+	counters   map[string]uint64
 }
 
 // FlushLeaked records the call.
@@ -41,6 +44,18 @@ func (f *Fake) FlushEgress(_ context.Context, pod netip.Addr, _ []netip.Addr) (i
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.EgressFlush = append(f.EgressFlush, pod)
+	return 0, nil
+}
+
+// FlushStale records the call.
+func (f *Fake) FlushStale(_ context.Context, eip netip.Addr, stale func(src, dst netip.Addr) bool) (int, error) {
+	f.mu.Lock()
+	f.StaleFlush = append(f.StaleFlush, eip)
+	probe := f.StaleProbe
+	f.mu.Unlock()
+	if probe != nil {
+		probe(eip, stale)
+	}
 	return 0, nil
 }
 

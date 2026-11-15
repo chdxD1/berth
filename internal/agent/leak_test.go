@@ -303,3 +303,58 @@ func TestExhaustionEventsAreRateLimitedAndCountersSurviveApplyErrors(t *testing.
 		t.Fatalf("LeakGuardDrop although the Apply failed: %d, want 1", n)
 	}
 }
+
+func TestRemovedDestinationFlushesItsNATedFlows(t *testing.T) {
+	e := newEnv(t, append(baseObjs(), pod("p1", "n1", "10.244.1.5", web))...)
+	type probe struct {
+		eip   netip.Addr
+		stale func(src, dst netip.Addr) bool
+	}
+	var probes []probe
+	e.dp.StaleProbe = func(eip netip.Addr, stale func(src, dst netip.Addr) bool) { probes = append(probes, probe{eip, stale}) }
+	e.sync()
+	first := len(probes) // agent start: one sweep per egress IP
+	if first == 0 {
+		t.Fatal("no sweep after the first apply")
+	}
+	for _, p := range probes {
+		if p.eip.Is4() && p.stale(ip("10.244.1.5"), ip("8.8.8.8")) {
+			t.Fatal("a covered destination is not stale")
+		}
+	}
+	e.clk = e.clk.Add(time.Second)
+	e.sync()
+	if len(probes) != first {
+		t.Fatalf("no sweep without a change: %d -> %d", first, len(probes))
+	}
+	var eg egressv1.EgressNAT
+	if err := e.c.Get(context.Background(), client.ObjectKey{Name: "web"}, &eg); err != nil {
+		t.Fatal(err)
+	}
+	eg.Spec.Destinations = []string{"9.0.0.0/8"}
+	if err := e.c.Update(context.Background(), &eg); err != nil {
+		t.Fatal(err)
+	}
+	e.sync()
+	if len(probes) == first {
+		t.Fatal("no sweep after the destination change")
+	}
+	var v4 *probe
+	for i := first; i < len(probes); i++ {
+		if probes[i].eip.Is4() {
+			v4 = &probes[i]
+		}
+	}
+	if v4 == nil {
+		t.Fatal("no IPv4 sweep")
+	}
+	if !v4.stale(ip("10.244.1.5"), ip("8.8.8.8")) {
+		t.Fatal("flow to the removed destination must be stale")
+	}
+	if v4.stale(ip("10.244.1.5"), ip("9.1.2.3")) {
+		t.Fatal("flow to a remaining destination must stay")
+	}
+	if v4.stale(ip("10.244.9.9"), ip("8.8.8.8")) {
+		t.Fatal("flows of addresses that are not selected pods of this node are left alone")
+	}
+}

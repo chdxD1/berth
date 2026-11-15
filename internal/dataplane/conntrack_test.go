@@ -80,3 +80,21 @@ func TestDetachCopiesReferences(t *testing.T) {
 		t.Fatal("detach must copy the raw attributes")
 	}
 }
+
+func TestFlushStale(t *testing.T) {
+	l, _, _ := newTestLinux()
+	ct := &fakeCT{flows: append(ctPod(),
+		// NATed to the egress IP, destination still covered
+		ctf(6, "10.244.1.5", "172.18.255.242", "172.18.255.242", "172.18.255.232", 1501),
+		// originated by the holder of the egress IP itself
+		ctf(6, "172.18.255.232", "172.18.255.241", "172.18.255.241", "172.18.255.232", 50000))}
+	l.CT = ct
+	gone := netip.MustParseAddr("172.18.255.241")
+	n, err := l.FlushStale(context.Background(), netip.MustParseAddr("172.18.255.232"), func(_, dst netip.Addr) bool { return dst == gone })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := refs(ct.deleted); n != 1 || !slices.Equal(got, refs([]ctFlow{ctPod()[2]})) {
+		t.Fatalf("only the NATed flow to the removed destination: n=%d %q", n, got)
+	}
+}
