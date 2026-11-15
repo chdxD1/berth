@@ -205,3 +205,39 @@ tests:
       - eval_time: 30m
         alertname: BerthLeakGuardDropping
         exp_alerts: []
+
+  - name: BPF divert leak drops and re-attachments
+    interval: 1m
+    input_series:
+      - series: 'berth_divert_leak_drops_total{instance="a:9811"}'
+        values: '0+0x10 4+0x20'
+      - series: 'berth_divert_leak_drops_total{instance="b:9811"}'
+        values: '0+0x30'
+      - series: 'berth_divert_reattachments_total{instance="a:9811",device="eth0",reason="not_first"}'
+        values: '0+0x10 1+0x30'
+      - series: 'berth_divert_reattachments_total{instance="b:9811",device="eth0",reason="not_first"}'
+        values: '0+0x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BerthDivertLeakDrops
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: BerthDivertLeakDrops
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: "a:9811"}
+            exp_annotations:
+              summary: "a:9811: the BPF divert dropped packets that came back from the host stack without SNAT"
+              description: "Selected pods' packets to fail-closed destinations were diverted into netfilter but not translated (no SNAT rule matched). They were dropped instead of leaving with the pod or node address; look at the nft table and the agent log."
+      - eval_time: 25m
+        alertname: BerthDivertLeakDrops
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: BerthDivertReattached
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "a:9811", device: eth0}
+            exp_annotations:
+              summary: "a:9811: the BPF divert program had to be attached again on eth0"
+              description: "Another program got in front of it in the tcx egress chain, or the device or link was replaced. Until the agent's next resync, selected pods' traffic on that device took the CNI's path (with the CNI's masquerade)."
+      - eval_time: 45m
+        alertname: BerthDivertReattached
+        exp_alerts: []

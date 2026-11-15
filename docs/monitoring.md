@@ -181,6 +181,23 @@ No existing metric was renamed. The only change to an existing one is the new
 series of `berth_guard_packets_total` and `berth_hold_packets_total` of a
 deleted egress or family are now removed as well.
 
+### Agent: BPF divert (`--bpf-divert=on` only)
+
+Exported only by agents started with `--bpf-divert=on`
+([cilium-ebpf.md](cilium-ebpf.md)). The packet counters are the BPF
+program's per-CPU counters (summed over CPUs). The counter map is pinned, so
+the counters survive agent restarts and upgrades; they reset only when the
+pins are removed (`berth cleanup`).
+
+| Name | Type | Labels | Meaning |
+|---|---|---|---|
+| `berth_divert_diverted_packets_total` | counter | family | Packets of selected pods to destinations their egresses translate (or guard with `onUnavailable: Drop/Hold`) that the program sent through the host stack. |
+| `berth_divert_returned_packets_total` | counter | - | Diverted packets that came back from the host stack and were handed to the next program in the chain (normally with the egress IP as source). |
+| `berth_divert_leak_drops_total` | counter | - | Diverted packets that came back from the host stack still with a selected pod's source address, for a destination whose egress has `onUnavailable: Drop` or `Hold`: netfilter did not translate them, and the program dropped them instead of letting the CNI masquerade them. Should stay 0. |
+| `berth_divert_no_helper_drops_total` | counter | - | Packets for such destinations dropped because they could not be diverted (the helper device `berth-div` was missing). |
+| `berth_divert_not_translated_packets_total` | counter | - | Packets of selected pods to destinations their egresses do not translate (excluded, bypassed, not listed): left on the CNI's path. |
+| `berth_divert_reattachments_total` | counter | device, reason | Times the agent attached the program again at the head of a device's tcx egress chain: `not_first` (another program had been attached in front of it), `device_changed` (the device was re-created), `link_lost` (the pinned link was unusable). The first attachment on a device is not counted. |
+
 ### Controller (cluster-wide)
 
 | Name | Type | Labels | Meaning |
@@ -264,6 +281,20 @@ groups:
         annotations:
           summary: "{{ $labels.instance }}: held packets of {{ $labels.egress }} ({{ $labels.family }}) were dropped (timeout or queue overflow)"
           description: "No block arrived within --hold-timeout, or more than --hold-max packets waited."
+      - alert: BerthDivertLeakDrops
+        expr: sum by (instance) (increase(berth_divert_leak_drops_total[10m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }}: the BPF divert dropped packets that came back from the host stack without SNAT"
+          description: "Selected pods' packets to fail-closed destinations were diverted into netfilter but not translated (no SNAT rule matched). They were dropped instead of leaving with the pod or node address; look at the nft table and the agent log."
+      - alert: BerthDivertReattached
+        expr: sum by (instance, device) (increase(berth_divert_reattachments_total[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }}: the BPF divert program had to be attached again on {{ $labels.device }}"
+          description: "Another program got in front of it in the tcx egress chain, or the device or link was replaced. Until the agent's next resync, selected pods' traffic on that device took the CNI's path (with the CNI's masquerade)."
   - name: berth.agent
     rules:
       - alert: BerthUsageSamplingFailing
@@ -355,6 +386,8 @@ groups:
 | `BerthSelectedPodsWithoutBlock` | pods selected by an egress run on a node that has no active block of the family for 2 min | their traffic follows `onUnavailable`; check the claims and the API server |
 | `BerthLeakGuardDropping` | the leak guard dropped packets in the last 10 min | expected briefly after pod starts with `Drop` and no chain plugin; persistent drops mean no block or flows that cannot be SNATed |
 | `BerthHoldTimeouts` | held packets timed out or overflowed in the last 10 min | no block arrived within `--hold-timeout`; see `PortsExhausted` events |
+| `BerthDivertLeakDrops` | the BPF divert dropped packets that came back from the host stack untranslated (last 10 min) | no SNAT rule matched a diverted packet: compare `nft list table inet berth` with the pod and destination, and check the agent log; the packets were dropped, not leaked |
+| `BerthDivertReattached` | the agent had to attach the divert program again in the last 30 min | another program was attached at the head of the device's tcx egress chain, or the device was re-created; until the re-attach (at most one `--resync-period`), selected pods' traffic on that device was masqueraded by the CNI |
 | `BerthUsageSamplingFailing` | 3 or more failed conntrack samples in 10 min | the ctnetlink dump fails on the node (agent log, `V(1)` "dataplane usage unavailable"; e.g. missing `CAP_NET_ADMIN` or `nf_conntrack_netlink`): blocks do not grow, drain or release |
 | `BerthUsageSampleStale` | no successful usage sample for 5 min while the node owns blocks | as above, or the agent is stuck |
 | `BerthDataplaneApplyFailing` | 3 or more failed applies in 10 min | agent logs; nothing new takes effect on the node |
