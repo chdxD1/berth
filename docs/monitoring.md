@@ -294,7 +294,7 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.instance }}: the BPF divert program had to be attached again on {{ $labels.device }}"
-          description: "Another program got in front of it in the tcx egress chain, or the device or link was replaced. Until the agent's next resync, selected pods' traffic on that device took the CNI's path (with the CNI's masquerade)."
+          description: "A CNI program got in front of it in the tcx egress chain, or the device or link was replaced. Until the agent's next resync, selected pods' traffic on that device took the CNI's path (with the CNI's masquerade)."
   - name: berth.agent
     rules:
       - alert: BerthUsageSamplingFailing

@@ -237,7 +237,7 @@ tests:
           - exp_labels: {severity: warning, instance: "a:9811", device: eth0}
             exp_annotations:
               summary: "a:9811: the BPF divert program had to be attached again on eth0"
-              description: "Another program got in front of it in the tcx egress chain, or the device or link was replaced. Until the agent's next resync, selected pods' traffic on that device took the CNI's path (with the CNI's masquerade)."
+              description: "A CNI program got in front of it in the tcx egress chain, or the device or link was replaced. Until the agent's next resync, selected pods' traffic on that device took the CNI's path (with the CNI's masquerade)."
       - eval_time: 45m
         alertname: BerthDivertReattached
         exp_alerts: []
