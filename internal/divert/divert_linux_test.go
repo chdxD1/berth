@@ -130,10 +130,11 @@ func chain(t *testing.T, ifindex int) []link.ID {
 	return out
 }
 
-// foreignProg is a stand-in for the CNI's program (returns TCX_NEXT).
-func foreignProg(t *testing.T) *ebpf.Program {
+// foreignProg is a stand-in for another party's program (returns TCX_NEXT):
+// the CNI's ("cil_to_netdev") or an observer's.
+func foreignProg(t *testing.T, name string) *ebpf.Program {
 	t.Helper()
-	p, err := ebpf.NewProgram(&ebpf.ProgramSpec{Type: ebpf.SchedCLS, License: "GPL",
+	p, err := ebpf.NewProgram(&ebpf.ProgramSpec{Name: name, Type: ebpf.SchedCLS, License: "GPL",
 		Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, -1), asm.Return()}})
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +274,7 @@ func TestBPFAttachRestartUpgradeCleanup(t *testing.T) {
 		cfg := Config{PinRoot: root, Devices: []string{"up0"}}
 
 		// a CNI program already there (attached at the tail, like Cilium)
-		cni := foreignProg(t)
+		cni := foreignProg(t, "cil_to_netdev")
 		defer cni.Close()
 		cl, err := link.AttachTCX(link.TCXOptions{Program: cni, Attach: ebpf.AttachTCXEgress, Interface: up.Index, Anchor: link.Tail()})
 		if err != nil {
@@ -294,7 +295,7 @@ func TestBPFAttachRestartUpgradeCleanup(t *testing.T) {
 			t.Fatalf("after first sync: chain %v, CNI link %d", c, cniInfo.ID)
 		}
 		ours := c[0]
-		if n := testutil.ToFloat64(d.reattach.WithLabelValues("up0", "not_first")); n != 0 {
+		if n := testutil.ToFloat64(d.reattach.WithLabelValues("up0", "not_ahead")); n != 0 {
 			t.Errorf("first attach counted as re-attach")
 		}
 
@@ -326,7 +327,7 @@ func TestBPFAttachRestartUpgradeCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		old := foreignProg(t)
+		old := foreignProg(t, "berth_old")
 		if err := pl.Update(old); err != nil {
 			t.Fatal(err)
 		}
@@ -345,29 +346,55 @@ func TestBPFAttachRestartUpgradeCleanup(t *testing.T) {
 			t.Fatalf("after upgrade: link %d (want %d), tag %s (want %s)", info.ID, ours, pi.Tag, d.tag)
 		}
 
-		// another program jumps the queue: re-attached at the head, counted
-		other := foreignProg(t)
+		// an observer (OBI/Beyla attach at the head) gets in front: it is
+		// left alone, nothing is re-attached
+		obs := foreignProg(t, "obi_egress_flow")
+		defer obs.Close()
+		ol, err := link.AttachTCX(link.TCXOptions{Program: obs, Attach: ebpf.AttachTCXEgress, Interface: up.Index, Anchor: link.Head()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ol.Close()
+		obsInfo, _ := ol.Info()
+		if err := d.Sync(ctx, testModel(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if c := chain(t, up.Index); len(c) != 3 || c[0] != obsInfo.ID || c[1] != ours || c[2] != cniInfo.ID {
+			t.Fatalf("with an observer at the head: chain %v, want [%d %d %d]", c, obsInfo.ID, ours, cniInfo.ID)
+		}
+		if n := testutil.ToFloat64(d.reattach.WithLabelValues("up0", "not_ahead")); n != 0 {
+			t.Errorf("observer at the head caused %v re-attachments", n)
+		}
+
+		// a CNI program jumps the queue: re-attached directly before it
+		// (behind the observer), counted
+		other := foreignProg(t, "cil_from_host")
 		defer other.Close()
 		intr, err := link.AttachTCX(link.TCXOptions{Program: other, Attach: ebpf.AttachTCXEgress, Interface: up.Index, Anchor: link.Head()})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer intr.Close()
+		intrInfo, _ := intr.Info()
 		if err := d.Sync(ctx, testModel(), nil); err != nil {
 			t.Fatal(err)
-		}
-		c = chain(t, up.Index)
-		if len(c) != 3 || c[0] == ours {
-			t.Fatalf("after re-attach: chain %v", c)
 		}
 		pl, _ = link.LoadPinnedLink(filepath.Join(root, linksDir, "up0"), nil)
 		info, _ = pl.Info()
 		pl.Close()
-		if c[0] != info.ID {
-			t.Fatalf("pinned link %d is not first in %v", info.ID, c)
+		c = chain(t, up.Index)
+		if len(c) != 4 || info.ID == ours || c[0] != info.ID || c[1] != intrInfo.ID || c[2] != obsInfo.ID || c[3] != cniInfo.ID {
+			t.Fatalf("after re-attach: chain %v, want [%d(pinned) %d %d %d]", c, info.ID, intrInfo.ID, obsInfo.ID, cniInfo.ID)
 		}
-		if n := testutil.ToFloat64(d.reattach.WithLabelValues("up0", "not_first")); n != 1 {
+		if n := testutil.ToFloat64(d.reattach.WithLabelValues("up0", "not_ahead")); n != 1 {
 			t.Errorf("re-attachments %v", n)
+		}
+		// stable afterwards
+		if err := d.Sync(ctx, testModel(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if n := testutil.ToFloat64(d.reattach.WithLabelValues("up0", "not_ahead")); n != 1 {
+			t.Errorf("re-attachments after another sync %v", n)
 		}
 		if n, err := testutil.GatherAndCount(reg, "berth_divert_reattachments_total", "berth_divert_leak_drops_total", "berth_divert_diverted_packets_total"); err != nil || n < 4 {
 			t.Errorf("metrics: %d series, %v", n, err)
@@ -378,7 +405,7 @@ func TestBPFAttachRestartUpgradeCleanup(t *testing.T) {
 		if err := d.Sync(ctx, testModel(), nil); err != nil {
 			t.Fatal(err)
 		}
-		if c := chain(t, up.Index); len(c) != 2 {
+		if c := chain(t, up.Index); len(c) != 3 {
 			t.Errorf("up0 still has our program: %v", c)
 		}
 		if c := chain(t, up1.Index); len(c) != 1 {
@@ -389,7 +416,7 @@ func TestBPFAttachRestartUpgradeCleanup(t *testing.T) {
 		if err := d.Sync(ctx, testModel(), []string{"up0"}); err != nil {
 			t.Fatal(err)
 		}
-		if c := chain(t, up.Index); len(c) != 3 {
+		if c := chain(t, up.Index); len(c) != 4 {
 			t.Errorf("up0 (default route device): %v", c)
 		}
 		d.Close()
@@ -398,7 +425,7 @@ func TestBPFAttachRestartUpgradeCleanup(t *testing.T) {
 		if had, err := Remove(root); err != nil || !had {
 			t.Fatalf("remove: %v %v", had, err)
 		}
-		if c := chain(t, up.Index); len(c) != 2 {
+		if c := chain(t, up.Index); len(c) != 3 {
 			t.Errorf("after cleanup up0: %v", c)
 		}
 		if c := chain(t, up1.Index); len(c) != 0 {

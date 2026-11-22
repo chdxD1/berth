@@ -177,6 +177,7 @@ matrix, dynamic allocation, destinations, leak protection, gateway failover, res
 | Cilium with kube-proxy | passes |
 | Cilium, kube-proxy replacement, `bpf.hostLegacyRouting=true` | passes |
 | Cilium, kube-proxy replacement, eBPF host routing (its default), veth and netkit, agent flag `--bpf-divert=on` | protocol matrix, negative, ICMP errors, bulk, destinations: pass; leak protection and restarts: pass except timing checks (one per run in leak; on netkit, stalls of surviving sessions when everything restarts at once), never a packet with a wrong source; see [docs/cilium-ebpf.md](docs/cilium-ebpf.md#test-results) |
+| as above (veth), plus Grafana Beyla 3.42.0 (OBI) network metrics on tcx | chain order OBI, Berth, Cilium in both start orders, no re-attachment; protocol matrix, negative, ICMP errors, destinations pass; two timing checks in leak protection and restart failed (also seen without Beyla). See [docs/cilium-ebpf.md](docs/cilium-ebpf.md#with-obi--beyla) |
 | Cilium, kube-proxy replacement, eBPF host routing, **without** `--bpf-divert=on` | **does not work** |
 
 Announce mode `Service` was tested with MetalLB 0.16 (layer 2, and BGP with ECMP over three nodes to an

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -77,7 +78,7 @@ func runAgent(args []string) error {
 	var pluginTimeout, holdTimeout time.Duration
 	var holdQueue uint
 	var holdMax int
-	var bpfDivert, bpfDivertDevs string
+	var bpfDivert, bpfDivertDevs, bpfDivertAheadOf string
 	fs.StringVar(&cfg.NodeName, "node-name", os.Getenv("NODE_NAME"), "name of this node (env NODE_NAME)")
 	fs.StringVar(&cfg.Namespace, "namespace", envOr("POD_NAMESPACE", "berth-system"), "namespace for gateway leases and of the agent pod (env POD_NAMESPACE)")
 	fs.StringVar(&cfg.PodName, "pod-name", os.Getenv("POD_NAME"), "the agent's own pod, annotated with the announce mode Service egresses it steers (env POD_NAME; empty: not reported)")
@@ -110,6 +111,7 @@ func runAgent(args []string) error {
 	fs.IntVar(&holdMax, "hold-max", 1024, "maximum number of held packets (kernel queue length and agent bound); more are dropped")
 	fs.StringVar(&bpfDivert, "bpf-divert", "off", "tcx divert for CNIs whose eBPF datapath bypasses netfilter (Cilium eBPF host routing, netkit; see docs/cilium-ebpf.md): off | on. on needs Linux >= 6.6 (tcx) and the host's /sys/fs/bpf mounted; the agent does not start without them")
 	fs.StringVar(&bpfDivertDevs, "bpf-divert-devices", "", "comma-separated devices the divert program is attached to (default: the devices of the IPv4 and IPv6 default routes, re-evaluated on every resync)")
+	fs.StringVar(&bpfDivertAheadOf, "bpf-divert-ahead-of", strings.Join(divert.DefaultAheadOf, ","), "comma-separated glob patterns of tcx program names (the CNI's) the divert program must run before; it is attached directly before the first of them (at the head of the chain when there is none) and re-attached when one gets in front of it. Other programs, e.g. OBI/Beyla's, may run before it")
 	zo := zap.Options{Development: false}
 	zo.BindFlags(fs)
 	_ = fs.Parse(args)
@@ -146,7 +148,20 @@ func runAgent(args []string) error {
 			devs = append(devs, d)
 		}
 	}
-	dp, err := newDataplane(dpKind, markMask, snatMark, uint16(holdQueue), bpfDivert == "on", devs)
+	var aheadOf []string
+	for _, pat := range strings.Split(bpfDivertAheadOf, ",") {
+		if pat = strings.TrimSpace(pat); pat == "" {
+			continue
+		}
+		if _, err := filepath.Match(pat, ""); err != nil {
+			return fmt.Errorf("invalid --bpf-divert-ahead-of pattern %q: %w", pat, err)
+		}
+		aheadOf = append(aheadOf, pat)
+	}
+	if aheadOf == nil {
+		aheadOf = []string{} // empty flag: no program is treated as the CNI's
+	}
+	dp, err := newDataplane(dpKind, markMask, snatMark, uint16(holdQueue), bpfDivert == "on", devs, aheadOf)
 	if err != nil {
 		return err
 	}
@@ -245,7 +260,7 @@ func metricsOptions(addr string, secure bool) metricsserver.Options {
 
 func durPtr(d time.Duration) *time.Duration { return &d }
 
-func newDataplane(kind, markMask, snatMark string, holdQueue uint16, bpfDivert bool, divertDevs []string) (dataplane.Dataplane, error) {
+func newDataplane(kind, markMask, snatMark string, holdQueue uint16, bpfDivert bool, divertDevs, divertAheadOf []string) (dataplane.Dataplane, error) {
 	if kind != "linux" {
 		return dataplane.New(kind)
 	}
@@ -279,12 +294,12 @@ func newDataplane(kind, markMask, snatMark string, holdQueue uint16, bpfDivert b
 	if divert.DefaultMark&opt.MarkMask != 0 {
 		return nil, fmt.Errorf("--fwmark-mask %#x overlaps the divert mark %#x", opt.MarkMask, divert.DefaultMark)
 	}
-	d, err := divert.New(divert.Config{Devices: divertDevs, ReturnMark: opt.SNATMark, Registerer: metrics.Registry})
+	d, err := divert.New(divert.Config{Devices: divertDevs, AheadOf: divertAheadOf, ReturnMark: opt.SNATMark, Registerer: metrics.Registry})
 	if err != nil {
 		return nil, fmt.Errorf("--bpf-divert=on: %w", err)
 	}
 	l.Divert = d
-	ctrl.Log.Info("BPF divert loaded", "pins", divert.DefaultPinRoot, "devices", divertDevs, "returnMark", fmt.Sprintf("%#x", opt.SNATMark))
+	ctrl.Log.Info("BPF divert loaded", "pins", divert.DefaultPinRoot, "devices", divertDevs, "aheadOf", divertAheadOf, "returnMark", fmt.Sprintf("%#x", opt.SNATMark))
 	return l, nil
 }
 

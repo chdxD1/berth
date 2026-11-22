@@ -65,6 +65,7 @@ Agent flags:
 |---|---|---|
 | `--bpf-divert` | `off` | `on` loads and attaches the divert. With `off` nothing is loaded; if pins of an earlier run with `on` exist, the agent detaches that program and removes the pins at start (they would keep diverting with stale maps). |
 | `--bpf-divert-devices` | empty | Comma-separated devices to attach to. Empty: the devices of the IPv4 and IPv6 default routes, re-evaluated on every resync. |
+| `--bpf-divert-ahead-of` | `cil_*,cali_*` | Comma-separated glob patterns of tcx program names the divert program must run before (the CNI's). Programs of other names may run before it. |
 | `--snat-mark` | `0` | Also the skb mark the program sets on packets it hands to the next program after their trip through the stack: `0` for Cilium, `0x03000000` for Calico eBPF. |
 
 Add `--bpf-divert=on` to the agent's arguments in the DaemonSet (a commented line is there). The e2e
@@ -83,7 +84,7 @@ so `make docker-build` needs no clang on the host. A binary built without the ob
 
 ```
 pod ──bpf_lxc (policy, Cilium CT, FIB)──redirect_neigh──▶ eth0 tcx egress
-                                                          │ 1. berth_divert (head of the chain)
+                                                          │ 1. berth_divert (ahead of cil_to_netdev)
                                                           │    source = selected pod and destination translated
                                                           │    by its egresses? ── no ──▶ 2. cil_to_netdev ─▶ wire
                                                           │    yes: destination MAC := berth-div's MAC,
@@ -185,14 +186,48 @@ to the node IP first and passes it (end of the chain).
   `attachTCX()` uses `link.Tail()`, `upsertTCXProgram()` updates the pinned link first]. A Cilium
   that falls back to legacy tc filters would still run after any tcx program (the kernel runs tcx
   first).
+- The rule is "ahead of the CNI's programs", not "first". The CNI's programs are those whose name
+  matches `--bpf-divert-ahead-of` (default `cil_*,cali_*`). A first attachment goes directly
+  before the first of them (`BPF_F_BEFORE` on that program), or at the head when there is none.
+- Programs of other parties may run before the divert program. Observers such as OBI/Beyla attach
+  at the head, read the packet and pass it on, so the agent leaves them there and nobody competes
+  for the head. See [With OBI / Beyla](#with-obi--beyla).
 - On every resync (`--resync-period`, 60 s) and every change the agent queries each device's tcx
-  egress chain. If its link is not the first program, it attaches a second instance of the program
-  at the head, pins the new link in place of the old one (atomic rename) and only then closes the
-  old link, so there is always one attached instance. It logs an error and counts
-  `berth_divert_reattachments_total{reason="not_first"}`. Device re-created
+  egress chain. If a CNI program runs before its link, it attaches a second instance of the
+  program directly before that CNI program, pins the new link in place of the old one (atomic
+  rename) and only then closes the old link, so there is always one attached instance. It logs an
+  error and counts `berth_divert_reattachments_total{reason="not_ahead"}`. Device re-created
   (`reason="device_changed"`) and an unusable pinned link (`link_lost`) are handled the same way.
+- A program in front of the divert program that redirects or drops pod packets would take them
+  away from it. The agent cannot tell that from a program's name; only run observers there.
 - Devices dropped from the configured list (or no longer carrying a default route) are detached. If
   no default route exists at all, the existing attachments are kept.
+
+### With OBI / Beyla
+
+Tested with Grafana Beyla 3.42.0 (the OpenTelemetry eBPF instrumentation, programs
+`obi_egress_flow_parse` / `obi_ingress_flow_parse`) with `network.source: tc` and
+`ebpf.traffic_control_backend: tcx`, on Cilium 1.20.4 with eBPF host routing (veth) and
+`--bpf-divert=on`, in kind on one 2-CPU machine.
+
+- [observed] Beyla attaches at the head of the tcx chains of every interface. The uplink's egress
+  chain is `obi_egress_flow_parse`, `berth_divert`, `cil_to_netdev` in both start orders: Beyla
+  restarted while the divert was attached, and the divert attached while Beyla was already there.
+- [observed] With that order, `berth_divert_reattachments_total` stayed 0 on all nodes over the
+  run, and Beyla's pods kept running without restarts.
+- [observed] e2e groups matrix, negative, icmperr, dest, leak, restart, divert: 324 passed, 2
+  failed, 3 expected failures. The two failures are timing bounds (leak "chain on + Drop" within
+  6 s; restart "all at once" session gap, with the control pod stalled 2.97 s in the same window).
+  Both checks also failed in some runs without Beyla on this machine; whether Beyla's load makes
+  them more likely was not measured.
+- [observed] Beyla reports two flow records for a translated connection, one with the pod address
+  as source and one with the egress IP as source: its program on the uplink sees the packet on
+  the first pass (before the divert) and on the second pass (after the SNAT).
+- Agents before this rule required the divert to be first. With Beyla they attached again in
+  front of it once (`reason="not_first"`, one error log line per node), after which Beyla's uplink
+  program only saw the second pass. Beyla did not attach again, so there was no loop.
+- Not tested: Beyla's application instrumentation and trace-context propagation (which also use
+  tc programs), netkit, Calico eBPF, and other observers.
 
 ### Metrics
 

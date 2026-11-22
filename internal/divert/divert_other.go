@@ -23,8 +23,12 @@ type Config struct {
 	Helper     string
 	Mark       uint32
 	ReturnMark uint32
+	AheadOf    []string
 	Registerer prometheus.Registerer
 }
+
+// DefaultAheadOf matches the tcx programs of Cilium and Calico.
+var DefaultAheadOf = []string{"cil_*", "cali_*"}
 
 // Divert is not available on this platform.
 type Divert struct{}

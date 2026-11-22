@@ -51,9 +51,17 @@ type Config struct {
 	// ReturnMark is the skb mark of packets handed on after the second pass
 	// (berth's --snat-mark: 0 for Cilium, 0x03000000 for Calico eBPF).
 	ReturnMark uint32
+	// AheadOf are glob patterns of program names (the CNI's datapath
+	// programs) the divert program must run before (default DefaultAheadOf).
+	// Other programs (observers such as OBI/Beyla, which attach at the head
+	// and pass every packet on) may be in front of it.
+	AheadOf []string
 	// Registerer receives the metrics (nil: not registered).
 	Registerer prometheus.Registerer
 }
+
+// DefaultAheadOf matches the tcx programs of Cilium and Calico.
+var DefaultAheadOf = []string{"cil_*", "cali_*"}
 
 // Divert is the loaded program with its maps. It implements
 // dataplane.Diverter. Methods must not be called concurrently with each
@@ -414,11 +422,14 @@ func prune[K comparable](m *ebpf.Map, want, have map[K]uint32, n *int) error {
 
 func (d *Divert) linkPin(dev string) string { return filepath.Join(d.cfg.PinRoot, linksDir, dev) }
 
-// ensureLink makes our program the first one in dev's tcx egress chain:
-// re-uses the pinned link (replacing the program inside it when it is not
-// this binary's, which keeps its position and has no gap), and attaches a
-// new link at the head when there is none, it belongs to another device
-// (re-created with the same name), or another program got in front of it.
+// ensureLink makes our program run before the CNI's programs (cfg.AheadOf)
+// in dev's tcx egress chain: re-uses the pinned link (replacing the program
+// inside it when it is not this binary's, which keeps its position and has
+// no gap), and attaches a new link when there is none, it belongs to another
+// device (re-created with the same name), or a CNI program got in front of
+// it. The new link goes directly before the first CNI program (at the head
+// when there is none): programs in front of that one, such as OBI/Beyla's
+// flow parsers, keep their place, so nobody competes for the head.
 func (d *Divert) ensureLink(ctx context.Context, dev string) error {
 	logger := log.FromContext(ctx).WithName("divert")
 	ifc, err := net.InterfaceByName(dev)
@@ -441,15 +452,16 @@ func (d *Divert) ensureLink(ctx context.Context, dev string) error {
 				l.Close()
 				return err
 			}
-			first, err := isFirst(ifc.Index, info.ID)
+			_, behind, err := d.chainPos(ifc.Index, info.ID)
 			if err != nil {
 				l.Close()
 				return err
 			}
-			if first {
+			if behind == "" {
 				return l.Close() // closing our fd: the pin keeps it attached
 			}
-			reason = "not_first"
+			reason = "not_ahead"
+			logger.Info("a CNI program runs before the divert program", "device", dev, "program", behind)
 		}
 		old = l
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -470,12 +482,23 @@ func (d *Divert) ensureLink(ctx context.Context, dev string) error {
 		defer objs.Prog.Close() // the link keeps it
 		prog = objs.Prog
 	}
-	nl, err := link.AttachTCX(link.TCXOptions{Program: prog, Attach: ebpf.AttachTCXEgress, Interface: ifc.Index, Anchor: link.Head()})
+	anchor, where := link.Head(), "at the head of the tcx egress chain"
+	cni, _, err := d.chainPos(ifc.Index, 0)
 	if err != nil {
 		if old != nil {
 			old.Close()
 		}
-		return fmt.Errorf("attaching to the head of the tcx egress chain: %w", err)
+		return err
+	}
+	if cni != 0 {
+		anchor, where = link.BeforeProgramByID(cni), "before the CNI's program in the tcx egress chain"
+	}
+	nl, err := link.AttachTCX(link.TCXOptions{Program: prog, Attach: ebpf.AttachTCXEgress, Interface: ifc.Index, Anchor: anchor})
+	if err != nil {
+		if old != nil {
+			old.Close()
+		}
+		return fmt.Errorf("attaching %s: %w", where, err)
 	}
 	// replace the pin atomically (rename over it); only then let the old
 	// link go: there is always at least one attached instance
@@ -501,12 +524,12 @@ func (d *Divert) ensureLink(ctx context.Context, dev string) error {
 		old.Close() // its pin was replaced: this detaches it
 	}
 	if reason == "" {
-		logger.Info("attached the divert program at the head of the tcx egress chain", "device", dev)
-		d.reattach.WithLabelValues(dev, "not_first") // export the series from 0
+		logger.Info("attached the divert program "+where, "device", dev)
+		d.reattach.WithLabelValues(dev, "not_ahead") // export the series from 0
 		return nil
 	}
 	d.reattach.WithLabelValues(dev, reason).Inc()
-	logger.Error(nil, "divert program re-attached at the head of the tcx egress chain", "device", dev, "reason", reason)
+	logger.Error(nil, "divert program re-attached "+where, "device", dev, "reason", reason)
 	return nil
 }
 
@@ -532,18 +555,64 @@ func (d *Divert) updateProgram(ctx context.Context, l link.Link, info *link.Info
 	return nil
 }
 
-// isFirst reports whether the link linkID is the first program of the tcx
-// egress chain of ifindex.
-func isFirst(ifindex int, linkID link.ID) (bool, error) {
+// chainPos inspects the tcx egress chain of ifindex: cni is the first
+// program whose name matches cfg.AheadOf (0: none), behind the name of such a
+// program that runs before the link ours ("": none, or ours is not in the
+// chain).
+func (d *Divert) chainPos(ifindex int, ours link.ID) (cni ebpf.ProgramID, behind string, err error) {
 	r, err := link.QueryPrograms(link.QueryOptions{Target: ifindex, Attach: ebpf.AttachTCXEgress})
 	if err != nil {
-		return false, fmt.Errorf("querying the tcx egress chain: %w", err)
+		return 0, "", fmt.Errorf("querying the tcx egress chain: %w", err)
 	}
-	if len(r.Programs) == 0 {
-		return false, nil
+	var before []string
+	found := false
+	for _, ap := range r.Programs {
+		if id, ok := ap.LinkID(); ok && ours != 0 && id == ours {
+			found = true
+			continue
+		}
+		name := progName(ap.ID)
+		if !d.aheadOf(name) {
+			continue
+		}
+		if cni == 0 {
+			cni = ap.ID
+		}
+		if !found {
+			before = append(before, name)
+		}
 	}
-	id, ok := r.Programs[0].LinkID()
-	return ok && id == linkID, nil
+	if found && len(before) > 0 {
+		behind = before[0]
+	}
+	return cni, behind, nil
+}
+
+// progName is the kernel's name of program id ("" when it is gone).
+func progName(id ebpf.ProgramID) string {
+	p, err := ebpf.NewProgramFromID(id)
+	if err != nil {
+		return ""
+	}
+	defer p.Close()
+	pi, err := p.Info()
+	if err != nil {
+		return ""
+	}
+	return pi.Name
+}
+
+func (d *Divert) aheadOf(name string) bool {
+	pats := d.cfg.AheadOf
+	if pats == nil {
+		pats = DefaultAheadOf
+	}
+	for _, pat := range pats {
+		if ok, _ := filepath.Match(pat, name); ok && name != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // detachOthers detaches our links from devices that are not in devs, and
@@ -645,7 +714,7 @@ func Remove(pinRoot string) (bool, error) {
 func (d *Divert) initMetrics() {
 	d.reattach = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "berth_divert_reattachments_total",
-		Help: "Times the agent attached the divert program again at the head of a device's tcx egress chain: not_first (another program had got in front of it), device_changed (the device was re-created), link_lost (the pinned link was unusable).",
+		Help: "Times the agent attached the divert program again in a device's tcx egress chain: not_ahead (a CNI program had got in front of it), device_changed (the device was re-created), link_lost (the pinned link was unusable).",
 	}, []string{"device", "reason"})
 	d.famDiv = prometheus.NewDesc("berth_divert_diverted_packets_total",
 		"Packets of selected pods to translated destinations that the divert program sent through the host stack, per family (from the program's per-CPU counters; they survive agent restarts).", []string{"family"}, nil)

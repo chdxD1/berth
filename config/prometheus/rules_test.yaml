@@ -213,9 +213,9 @@ tests:
         values: '0+0x10 4+0x20'
       - series: 'berth_divert_leak_drops_total{instance="b:9811"}'
         values: '0+0x30'
-      - series: 'berth_divert_reattachments_total{instance="a:9811",device="eth0",reason="not_first"}'
+      - series: 'berth_divert_reattachments_total{instance="a:9811",device="eth0",reason="not_ahead"}'
         values: '0+0x10 1+0x30'
-      - series: 'berth_divert_reattachments_total{instance="b:9811",device="eth0",reason="not_first"}'
+      - series: 'berth_divert_reattachments_total{instance="b:9811",device="eth0",reason="not_ahead"}'
         values: '0+0x40'
     alert_rule_test:
       - eval_time: 5m
