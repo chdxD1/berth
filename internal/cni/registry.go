@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Package cni holds the node agent's side of the berth CNI chain plugin:
 // the registry of pod sandboxes the plugin reported, the unix-socket API the
 // plugin talks to, and the shared wire types.

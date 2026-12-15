@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Package cnichain installs the berth CNI chain plugin on a node: it copies
 // the plugin binary into the CNI bin directory and (auto mode) appends the
 // plugin to the plugins list of the active CNI network configuration,

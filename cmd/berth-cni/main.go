@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Command berth-cni is the berth CNI chain plugin. The agent installs it
 // as "berth" into the host's CNI bin directory. See docs/cni-chaining.md.
 package main

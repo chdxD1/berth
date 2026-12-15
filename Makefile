@@ -20,7 +20,7 @@ $(BPF_OBJ): $(BPF_SRC)
 	BPF2GO_CC=$(CLANG) go generate ./internal/divert
 
 generate:
-	$(CONTROLLER_GEN) object paths=./api/...
+	$(CONTROLLER_GEN) object:headerFile=hack/boilerplate.go.txt paths=./api/...
 
 manifests:
 	$(CONTROLLER_GEN) crd paths=./api/... output:crd:artifacts:config=config/crd

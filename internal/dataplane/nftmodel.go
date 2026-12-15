@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 package dataplane
 
 // The structured model of the agent's nftables table and the pure diff that

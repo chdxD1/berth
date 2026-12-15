@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Command berth is the single binary of the berth project.
 //
 //	berth agent      [flags]   per-node agent (DaemonSet, hostNetwork)

@@ -246,3 +246,15 @@ run `make bpf`.
 [rfc6346]: https://www.rfc-editor.org/rfc/rfc6346
 [rfc7597]: https://www.rfc-editor.org/rfc/rfc7597
 [dt46]: https://lkml.iu.edu/hypermail/linux/kernel/2106.2/02516.html
+
+## License
+
+berth is licensed under the [Apache License, Version 2.0](LICENSE), except for
+the BPF program in [`internal/divert/bpf/`](internal/divert/bpf/), which is
+dual-licensed under the [GNU General Public License, Version 2.0](internal/divert/bpf/LICENSE.GPL-2.0)
+(only) and the [BSD 2-Clause License](internal/divert/bpf/LICENSE.BSD-2-Clause),
+as Cilium does with its datapath. The kernel's verifier requires a
+GPL-compatible license for the program to call GPL-only BPF helpers; the BSD
+option keeps the compiled object compatible with the Apache-licensed agent
+that embeds and loads it. Each source file names its license with an
+`SPDX-License-Identifier` line.

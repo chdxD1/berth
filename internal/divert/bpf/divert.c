@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+// Copyright The berth Authors.
 //
 // berth_divert: tcx egress program for the node's uplink device(s), loaded by
 // the berth agent with --bpf-divert=on (internal/divert, docs/cilium-ebpf.md).

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Package alloc contains the pure port-block arithmetic: enumerating aligned
 // blocks, deterministic naming, per-node candidate ordering and validity or
 // overlap checks. It has no Kubernetes dependencies.

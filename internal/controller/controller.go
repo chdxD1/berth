@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Package controller is the central control plane: it validates EgressNAT
 // objects, garbage-collects stale or invalid PortBlocks and maintains status.
 package controller

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 package controller
 
 // Announce mode Service: one Service of type LoadBalancer per EgressNAT in

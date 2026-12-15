@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Package v1alpha1 contains the egress.berth.dev/v1alpha1 API types.
 // +kubebuilder:object:generate=true
 // +groupName=egress.berth.dev

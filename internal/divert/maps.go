@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Package divert is the tcx divert of the berth agent (--bpf-divert): a BPF
 // program at the head of the uplinks' tcx egress chain that sends packets
 // of selected pods to translated destinations through the host stack (and

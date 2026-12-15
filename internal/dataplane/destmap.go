@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 package dataplane
 
 // Destination resolution: which egress (if any) NATs a packet to destination

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Package wire is the protocol between the berth CNI plugin and the node
 // agent: JSON over HTTP on a unix socket. Standard library only, so the
 // plugin binary stays small.

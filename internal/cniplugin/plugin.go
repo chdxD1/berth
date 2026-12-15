@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Package cniplugin implements the berth CNI chain plugin (binary
 // cmd/berth-cni, installed as "berth" in the CNI bin directory). It is
 // placed after the main CNI in a conflist. On ADD it hands the pod's identity

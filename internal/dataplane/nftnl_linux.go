@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 package dataplane
 
 // nftables over netlink: the agent's table is read back into the model of

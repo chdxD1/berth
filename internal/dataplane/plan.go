@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 package dataplane
 
 // Pure diffing: Desired vs. what exists -> ordered kernel operations.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright The berth Authors.
+
 // Package dataplane defines the interface between the node agent's control
 // logic and the packet-processing implementation (nftables / iproute2 on
 // Linux). The types in this file are the stable contract for implementers.
