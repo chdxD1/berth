@@ -21,7 +21,7 @@ func sample(order bool) State {
 		pods = []netip.Addr{p2, p1}
 		blocks = []PortRange{r2, r1}
 	}
-	return State{NodeName: "n", LocalSID: a("fd5e:6e61:74::1"), Egresses: []EgressState{{Name: "x", Families: []FamilyState{
+	return State{NodeName: "n", Egresses: []EgressState{{Name: "x", Families: []FamilyState{
 		{Family: 6, EgressIP: a("fc00::1")},
 		{Family: 4, EgressIP: a("1.2.3.4"), LocalPodIPs: pods, ActiveBlocks: blocks},
 	}}}}

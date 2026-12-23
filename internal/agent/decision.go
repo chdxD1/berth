@@ -4,7 +4,6 @@
 package agent
 
 import (
-	"net/netip"
 	"sort"
 	"time"
 )
@@ -121,17 +120,4 @@ func Decide(in DecideInput) Decision {
 		}
 	}
 	return d
-}
-
-// SIDFor derives a node's SRv6 SID: the network bits of prefix combined with
-// the low 64 bits of the node's IPv6 address. The prefix must be IPv6 and at
-// most /64 long.
-func SIDFor(prefix netip.Prefix, nodeIP netip.Addr) (netip.Addr, bool) {
-	if !prefix.IsValid() || !prefix.Addr().Is6() || prefix.Bits() > 64 || !nodeIP.Is6() || nodeIP.Is4In6() {
-		return netip.Addr{}, false
-	}
-	p := prefix.Masked().Addr().As16()
-	n := nodeIP.As16()
-	copy(p[8:], n[8:])
-	return netip.AddrFrom16(p), true
 }

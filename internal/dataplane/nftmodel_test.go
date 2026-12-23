@@ -37,19 +37,19 @@ func stateEdges() State {
 	f4, f6 := &s.Egresses[0].Families[0], &s.Egresses[0].Families[1]
 	f4.ActiveBlocks = []PortRange{{65535, 65535}}
 	f4.RemoteBlocks = []RemoteBlock{
-		{Range: PortRange{0, 63}, NodeName: "w1", NodeSID: sidW1, NodeAddr: nodeW1},
-		{Range: PortRange{65472, 65534}, NodeName: "w2", NodeSID: sidW2, NodeAddr: nodeW2},
+		{Range: PortRange{0, 63}, NodeName: "w1", NodeAddr: nodeW1},
+		{Range: PortRange{65472, 65534}, NodeName: "w2", NodeAddr: nodeW2},
 	}
 	for i := 0; i < 600; i++ { // 1024.. in 32-port blocks, alternating nodes
-		rb := RemoteBlock{Range: PortRange{uint16(1024 + 32*i), uint16(1024 + 32*i + 31)}, NodeName: "w1", NodeSID: sidW1, NodeAddr: nodeW1}
+		rb := RemoteBlock{Range: PortRange{uint16(1024 + 32*i), uint16(1024 + 32*i + 31)}, NodeName: "w1", NodeAddr: nodeW1}
 		if i%2 == 1 {
-			rb.NodeName, rb.NodeSID, rb.NodeAddr = "w2", sidW2, nodeW2
+			rb.NodeName, rb.NodeAddr = "w2", nodeW2
 		}
 		f4.RemoteBlocks = append(f4.RemoteBlocks, rb)
 	}
 	f6.RemoteBlocks = []RemoteBlock{
-		{Range: PortRange{0, 0}, NodeName: "w1", NodeSID: sidW1, NodeAddr: nodeW1},
-		{Range: PortRange{1, 65535}, NodeName: "w2", NodeSID: sidW2, NodeAddr: nodeW2},
+		{Range: PortRange{0, 0}, NodeName: "w1", NodeAddr: nodeW1},
+		{Range: PortRange{1, 65535}, NodeName: "w2", NodeAddr: nodeW2},
 	}
 	for i := 0; i < 700; i++ {
 		f4.LocalPodIPs = append(f4.LocalPodIPs, netip.AddrFrom4([4]byte{10, 244, byte(i >> 8), byte(i)}))
@@ -59,10 +59,10 @@ func stateEdges() State {
 
 func TestRenderBaseChainsAlwaysPresent(t *testing.T) {
 	want := map[string]nftBase{
-		"sid_watch":   {Type: "filter", Hook: nfInetPrerouting, Prio: -300, Policy: nfAccept},
-		"steer":       {Type: "filter", Hook: nfInetPrerouting, Prio: -300, Policy: nfAccept},
-		"guard":       {Type: "filter", Hook: nfInetForward, Prio: 10, Policy: nfAccept},
-		"postrouting": {Type: "nat", Hook: nfInetPostrouting, Prio: 90, Policy: nfAccept},
+		"tunnel_watch": {Type: "filter", Hook: nfInetPrerouting, Prio: -300, Policy: nfAccept},
+		"steer":        {Type: "filter", Hook: nfInetPrerouting, Prio: -300, Policy: nfAccept},
+		"guard":        {Type: "filter", Hook: nfInetForward, Prio: 10, Policy: nfAccept},
+		"postrouting":  {Type: "nat", Hook: nfInetPostrouting, Prio: 90, Policy: nfAccept},
 	}
 	for name, s := range goldenStates() {
 		tbl := render(t, s).Table

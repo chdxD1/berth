@@ -127,7 +127,7 @@ with the new rule. Consequences:
 - The agent updates its table **in place** in one netlink transaction: it
   reads the live table back, compares it structurally with the rendered one
   and only flushes and refills the sets and chains that differ, adds what is
-  new and deletes what is no longer rendered. The base chains (`sid_watch`,
+  new and deletes what is no longer rendered. The base chains (`tunnel_watch`,
   `guard`, `postrouting`, `steer`) are rendered whenever the table exists and
   are never deleted, so an update never unregisters a hook. Counters and the
   table handle survive every update. The atomic replace (delete table +

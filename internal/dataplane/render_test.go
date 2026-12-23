@@ -5,10 +5,12 @@ package dataplane
 
 import (
 	"flag"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,8 +23,6 @@ func pfx(s string) netip.Prefix { return netip.MustParsePrefix(s) }
 var (
 	eip4   = a("172.18.200.1")
 	eip6   = a("fc00:f853:ccd:e793::c8:1")
-	sidW1  = a("fd5e:6e61:74::242:ac12:2")
-	sidW2  = a("fd5e:6e61:74::242:ac12:3")
 	nodeW1 = a("fc00:f853:ccd:e793::2")
 	nodeW2 = a("fc00:f853:ccd:e793::3")
 )
@@ -51,7 +51,7 @@ var excl6 = []netip.Prefix{pfx("fd00:10:244::/56"), pfx("fd00:10:96::/112"), pfx
 
 // Source node, one active block per family.
 func stateSource() State {
-	return State{NodeName: "w1", LocalSID: sidW1, Egresses: []EgressState{{Name: "web", Families: []FamilyState{
+	return State{NodeName: "w1", Egresses: []EgressState{{Name: "web", Families: []FamilyState{
 		{Family: 4, EgressIP: eip4, LocalPodIPs: []netip.Addr{a("10.244.1.2"), a("10.244.1.3")},
 			ActiveBlocks: []PortRange{{1024, 1087}}, ExcludedCIDRs: excl4, Destinations: all4},
 		{Family: 6, EgressIP: eip6, LocalPodIPs: []netip.Addr{a("fd00:10:244:1::2")},
@@ -76,7 +76,7 @@ func stateMultiBlock() State {
 // specific hole inside the bypass ranges.
 func stateDestinations() State {
 	beta4, beta6 := a("172.18.201.1"), a("fc00:f853:ccd:e793::c9:1")
-	return State{NodeName: "w1", LocalSID: sidW1, Egresses: []EgressState{
+	return State{NodeName: "w1", Egresses: []EgressState{
 		{Name: "alpha", Families: []FamilyState{
 			{Family: 4, EgressIP: eip4, LocalPodIPs: []netip.Addr{a("10.244.1.2"), a("10.244.1.3")},
 				ActiveBlocks: []PortRange{{1024, 1087}, {4096, 4159}}, ExcludedCIDRs: excl4, Destinations: all4, BypassCIDRs: byp4},
@@ -96,16 +96,29 @@ func stateDestinations() State {
 
 // Gateway only (control-plane, no local pods), two remote nodes.
 func stateGateway() State {
-	return State{NodeName: "cp", LocalSID: a("fd5e:6e61:74::242:ac12:4"), Egresses: []EgressState{{Name: "web", Families: []FamilyState{
+	return State{NodeName: "cp", Egresses: []EgressState{{Name: "web", Families: []FamilyState{
 		{Family: 4, EgressIP: eip4, IsGateway: true, RemoteBlocks: []RemoteBlock{
-			{Range: PortRange{1024, 1087}, NodeName: "w1", NodeSID: sidW1, NodeAddr: nodeW1},
-			{Range: PortRange{4096, 4159}, NodeName: "w1", NodeSID: sidW1, NodeAddr: nodeW1},
-			{Range: PortRange{1088, 1151}, NodeName: "w2", NodeSID: sidW2, NodeAddr: nodeW2},
+			{Range: PortRange{1024, 1087}, NodeName: "w1", NodeAddr: nodeW1},
+			{Range: PortRange{4096, 4159}, NodeName: "w1", NodeAddr: nodeW1},
+			{Range: PortRange{1088, 1151}, NodeName: "w2", NodeAddr: nodeW2},
 		}},
 		{Family: 6, EgressIP: eip6, IsGateway: true, RemoteBlocks: []RemoteBlock{
-			{Range: PortRange{2048, 2111}, NodeName: "w2", NodeSID: sidW2, NodeAddr: nodeW2},
+			{Range: PortRange{2048, 2111}, NodeName: "w2", NodeAddr: nodeW2},
 		}},
 	}}}}
+}
+
+// The same gateway in a cluster whose nodes publish IPv4 addresses: the
+// tunnel runs over the IPv4 underlay (both egress IP families inside it).
+func stateGatewayV4() State {
+	s := stateGateway()
+	for i := range s.Egresses[0].Families {
+		for j := range s.Egresses[0].Families[i].RemoteBlocks {
+			rb := &s.Egresses[0].Families[i].RemoteBlocks[j]
+			rb.NodeAddr = map[string]netip.Addr{"w1": a("172.18.0.2"), "w2": a("172.18.0.3")}[rb.NodeName]
+		}
+	}
+	return s
 }
 
 // Gateway that is also a source node: its own blocks stay out of the steering maps.
@@ -174,13 +187,20 @@ func describe(d Desired) string {
 	var b strings.Builder
 	w := func(s string) { b.WriteString(s + "\n") }
 	for _, l := range d.Links {
-		w("link " + l.Name + " " + l.Kind + " table=" + itoa(l.Table) + " mtu=" + itoa(l.MTU) + " addr=" + l.Addr)
+		w("link " + l.Name + " " + l.Kind + " port=" + itoa(l.Port) + " mac=" + l.MAC + " mtu=" + itoa(l.MTU) + " addr=" + l.Addr)
 	}
 	for _, s := range d.Sysctls {
 		w("sysctl " + s.Path + "=" + s.Value)
 	}
+	for _, n := range d.Neighs {
+		w("neigh " + n.Addr.String() + " lladdr " + n.MAC + " dev " + n.Dev)
+	}
 	for _, r := range d.Routes {
-		w("route -" + itoa(r.Family) + " " + r.Dst.String() + " " + strings.Join(r.Spec(), " ") + " table " + itoa(r.Table))
+		dst := r.Dst.String()
+		if r.Throw {
+			dst = "throw " + dst
+		}
+		w(strings.TrimSpace("route -"+itoa(r.Family)+" "+dst+" "+strings.Join(r.Spec(), " ")) + " table " + itoa(r.Table))
 	}
 	for _, r := range d.Rules {
 		w("rule -" + itoa(r.Family) + " " + strings.Join(ruleSel(r), " "))
@@ -220,6 +240,7 @@ func TestRenderGolden(t *testing.T) {
 		"source":         stateSource(),
 		"multiblock":     stateMultiBlock(),
 		"gateway":        stateGateway(),
+		"gateway_v4":     stateGatewayV4(),
 		"gateway_source": stateGatewaySource(),
 		"destinations":   stateDestinations(),
 		"service":        stateService(),
@@ -234,7 +255,7 @@ func TestRenderGolden(t *testing.T) {
 }
 
 func TestRenderEmpty(t *testing.T) {
-	d := render(t, State{NodeName: "n", LocalSID: sidW1})
+	d := render(t, State{NodeName: "n"})
 	if d.NFT != "" || len(d.Links)+len(d.Routes)+len(d.Rules)+len(d.Proxies)+len(d.Sysctls) != 0 {
 		t.Fatalf("empty state must render nothing: %+v", d)
 	}
@@ -255,7 +276,7 @@ func TestDrainingOnlyKeepsDecapButNoSNAT(t *testing.T) {
 	f.DrainingBlocks, f.ActiveBlocks = f.ActiveBlocks, nil
 	s.Egresses[0].Families = s.Egresses[0].Families[:1]
 	d := render(t, s)
-	if !d.Source || strings.Contains(d.NFT, "snat") || !strings.Contains(d.NFT, "sid_rx") {
+	if !d.Source || strings.Contains(d.NFT, "snat") || !strings.Contains(d.NFT, "tunnel_rx") || !slices.ContainsFunc(d.Links, func(l Link) bool { return l.Name == TunnelDev }) {
 		t.Fatalf("draining-only must keep the decap and drop SNAT:\n%s", d.NFT)
 	}
 }
@@ -275,7 +296,7 @@ func TestGatewaySourceOwnBlocksNotSteered(t *testing.T) {
 	// Remote blocks equal to own node's name are ignored defensively.
 	s := stateGatewaySource()
 	s.Egresses[0].Families[0].RemoteBlocks = append(s.Egresses[0].Families[0].RemoteBlocks,
-		RemoteBlock{Range: PortRange{9216, 9279}, NodeName: "cp", NodeSID: sidW1, NodeAddr: nodeW1})
+		RemoteBlock{Range: PortRange{9216, 9279}, NodeName: "cp", NodeAddr: nodeW1})
 	if d2 := render(t, s); d2.NFT != d.NFT {
 		t.Fatal("self remote block must be ignored")
 	}
@@ -286,7 +307,7 @@ func TestMarkAllocation(t *testing.T) {
 	mk := func(names ...string) State {
 		var rbs []RemoteBlock
 		for i, n := range names {
-			rbs = append(rbs, RemoteBlock{Range: PortRange{uint16(1024 + 64*i), uint16(1087 + 64*i)}, NodeName: n, NodeSID: sidW1, NodeAddr: nodeW1})
+			rbs = append(rbs, RemoteBlock{Range: PortRange{uint16(1024 + 64*i), uint16(1087 + 64*i)}, NodeName: n, NodeAddr: nodeW1})
 		}
 		return State{NodeName: "gw", Egresses: []EgressState{{Name: "e", Families: []FamilyState{{Family: 4, EgressIP: eip4, IsGateway: true, RemoteBlocks: rbs}}}}}
 	}
@@ -326,10 +347,46 @@ func TestMarkAllocation(t *testing.T) {
 	if err != nil || r2[0].Mark&^0x00ff0000 != 0 || r2[0].Mark == 0 {
 		t.Fatalf("shifted: %+v %v", r2, err)
 	}
-	for _, bad := range []uint32{0, 0x0101, 0xc000, 0x4000} {
-		if (Options{MarkMask: bad}).validate() == nil {
+	// 0xffff0000: more slots than on-link next hops below TunnelAddr
+	for _, bad := range []uint32{0, 0x0101, 0xc000, 0x4000, 0xffff0000} {
+		if (Options{MarkMask: bad, TunnelPort: DefaultTunnelPort}).validate() == nil {
 			t.Fatalf("mask %#x must be rejected", bad)
 		}
+	}
+	if (Options{MarkMask: 0x7fff0000, TunnelPort: DefaultTunnelPort}).validate() != nil || (Options{MarkMask: DefaultMarkMask}).validate() == nil {
+		t.Fatal("a 15-bit mask is valid; a tunnel port is required")
+	}
+}
+
+// The inner frame of the tunnel is addressed to the owning node's device:
+// every node derives the same address for a given node name, the addresses
+// differ between nodes (a VXLAN device drops frames from its own address),
+// and the next hops that map to them never collide with the device's own
+// address.
+func TestTunnelAddressing(t *testing.T) {
+	seen := map[string]string{}
+	for i := 1; i < 4000; i++ {
+		for _, name := range []string{"node-" + strconv.Itoa(i), "ip-10-0-" + strconv.Itoa(i>>8) + "-" + strconv.Itoa(i&0xff) + ".eu-central-1.compute.internal"} {
+			m := TunnelMAC(name)
+			hw, err := net.ParseMAC(m)
+			if err != nil || hw[0]&0x03 != 0x02 {
+				t.Fatalf("%s: %q is not a locally administered unicast address (%v)", name, m, err)
+			}
+			if o, dup := seen[m]; dup {
+				t.Fatalf("%s and %s share %s", name, o, m)
+			}
+			seen[m] = name
+		}
+	}
+	own := pfx(TunnelAddr).Addr()
+	for _, slot := range []int{1, 255, 256, maxMarkSlots} {
+		nh4, nh6 := tunnelNextHop(4, slot), tunnelNextHop(6, slot)
+		if !nh4.IsLinkLocalUnicast() || !nh6.IsLinkLocalUnicast() || nh4.Compare(own) >= 0 {
+			t.Fatalf("slot %d: next hops %s %s", slot, nh4, nh6)
+		}
+	}
+	if tunnelNextHop(4, 0x1234) != a("169.254.18.52") || tunnelNextHop(6, 0x1234) != a("fe80::1234") {
+		t.Fatalf("next hops of slot 0x1234: %s %s", tunnelNextHop(4, 0x1234), tunnelNextHop(6, 0x1234))
 	}
 }
 
@@ -362,8 +419,11 @@ func TestUplinkAndTunnelMTU(t *testing.T) {
 			mtu = l.MTU
 		}
 	}
-	if mtu != 8960 {
+	if mtu != 9000-TunnelOverhead6 {
 		t.Fatalf("tunnel mtu %d", mtu)
+	}
+	if d, err = Render(Normalize(stateGatewayV4()), DefaultOptions(), f); err != nil || d.Links[0].Name != TunnelDev || d.Links[0].MTU != 9000-TunnelOverhead4 {
+		t.Fatalf("tunnel mtu over IPv4: %+v, %v", d.Links, err)
 	}
 	// An EIP outside every connected prefix gets a route but no proxy entry.
 	s := stateGateway()
@@ -465,7 +525,7 @@ func TestServiceModeSteersWithoutAttracting(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"9216-9279 : jump x0_v4_own", "1024-1087 : jump to_n149", `counter name "unsteered_v4_web" drop`,
-		`ip daddr 172.18.200.1 iifname != "berth-vrf" jump x0_v4`, `ip6 daddr fc00:f853:ccd:e793::c8:1 iifname != "berth-vrf" jump x1_v6`, "fib daddr type local accept",
+		`ip daddr 172.18.200.1 iifname != "berth-tnl" jump x0_v4`, `ip6 daddr fc00:f853:ccd:e793::c8:1 iifname != "berth-tnl" jump x1_v6`, "fib daddr type local accept",
 		`ip daddr 172.18.200.1 ct state { new, invalid } counter name "unsteered_v4_web" drop`} {
 		if !strings.Contains(d.NFT, want) {
 			t.Errorf("missing %q in\n%s", want, d.NFT)

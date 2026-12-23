@@ -55,8 +55,8 @@ Applied to Kubernetes:
 2. **NAT happens locally.** The node SNATs the pod's traffic to the egress IP, using only source ports
    (or ICMP echo ids) from its own blocks, and sends the packet straight out. No tunnel, no detour.
 3. **Return traffic is steered, not tracked.** A gateway node attracts the egress IP. For each packet it
-   looks at the destination port, finds the block's owner, and forwards the packet to that node over the
-   IPv6 underlay. It keeps no per-connection state, so any number of nodes can do this at the same time.
+   looks at the destination port, finds the block's owner, and forwards the packet to that node through
+   a VXLAN tunnel. It keeps no per-connection state, so any number of nodes can do this at the same time.
 4. **The owning node reverses the NAT** with its own connection tracking and delivers to the pod.
 
 Blocks are dynamic: a node claims another block when its ports fill up, and drains and releases blocks
@@ -77,6 +77,7 @@ it no longer needs.
 ## Features
 
 - **IPv4 and IPv6**, with **TCP, UDP, SCTP and ICMP** (echo ids are allocated from the same blocks).
+  The network between the nodes can be IPv4 or IPv6, independent of the egress IP's family.
 - **Dynamic per-node port blocks**: grow under load, drain and release when idle.
 - **Several egresses per pod**, each with its own destinations; the longest matching prefix wins.
 - **Coil-style private-range fallback**: with destination `0.0.0.0/0`, `10.0.0.0/8` is still routed
@@ -156,12 +157,11 @@ external command. To inspect what it programmed, use the node's tools, e.g.
   `EgressNAT` that requests exactly the egress IPs, with every node of `gatewayNodeSelector` as an endpoint.
   MetalLB, kube-vip & co. announce the addresses from those nodes (one in layer 2 mode, all of them with BGP);
   every eligible node steers. Berth announces nothing itself in this mode.
-- **Data path.** Rules live in one nftables table (`inet berth`), updated in place. The node
-  decapsulates return traffic with an SRv6 `End.DT46` local SID.
-- **On "SRv6".** The gateway currently encapsulates with an `ip6tnl` device rather than a `seg6`
-  route, because kube-proxy's invalid-conntrack rule drops packets from the latter. On the wire this is
-  the same as SRv6 reduced encapsulation with a single SID. Details in
-  [hack/spike/NOTES.md](hack/spike/NOTES.md).
+- **Data path.** Rules live in one nftables table (`inet berth`), updated in place.
+- **Return tunnel.** The gateway forwards return traffic to the owning node in VXLAN, on its own UDP
+  port (4797) and between the nodes' addresses, over IPv4 or IPv6, whatever the family of the egress
+  IP. It does not use or touch the CNI's tunnel. How it works, what it needs from the network and
+  which other transports were considered: [docs/transport.md](docs/transport.md).
 
 ## Tested
 
@@ -185,6 +185,13 @@ FRR router) on kindnet (kube-proxy iptables, nftables and IPVS), Calico, Cilium 
 kube-proxy replacement (`bpf.hostLegacyRouting=true`), and with kube-vip 1.3 (ARP and BGP) on kindnet;
 see [docs/announcement.md](docs/announcement.md#supported-matrix-tested).
 
+With the VXLAN return tunnel, which replaced an IPv6-only one, these were run again: kindnet, Calico
+(iptables and eBPF) and Cilium (with kube-proxy, and kube-proxy replacement with legacy and with
+eBPF host routing, veth and netkit) over an IPv4 underlay; kindnet, Calico and Cilium with
+kube-proxy over an IPv6 underlay as well. Not run again: the Beyla row, leak protection on the
+kube-proxy replacement rows, and announce mode `Service`.
+[Results](docs/compatibility.md#vxlan-return-tunnel).
+
 Exact versions, counts and required settings are in [docs/compatibility.md](docs/compatibility.md).
 
 ## Limitations
@@ -196,7 +203,9 @@ Exact versions, counts and required settings are in [docs/compatibility.md](docs
   throughput. See [docs/cilium-ebpf.md](docs/cilium-ebpf.md).
 - **Calico eBPF needs the agent flag `--snat-mark=0x03000000`**, and with `natOutgoing` disabled on
   the pools also `--bpf-divert=on`. See [docs/calico-ebpf.md](docs/calico-ebpf.md).
-- **An IPv6 underlay between nodes is required**, also for IPv4-only egress IPs.
+- **UDP port 4797 must be open between the nodes** (the VXLAN return tunnel, `--tunnel-port`), and
+  return traffic that passes a gateway loses 50 bytes of MTU (70 over IPv6); the outside peer is told
+  by path-MTU discovery. See [docs/transport.md](docs/transport.md).
 - **Announce mode `Builtin`: one active gateway per egress**, on a shared layer-2 segment. For several
   receiving nodes (BGP ECMP) or routed networks use announce mode `Service`, which needs a load-balancer
   implementation (MetalLB, kube-vip, ...). Supported combinations: [docs/announcement.md](docs/announcement.md).
@@ -232,8 +241,7 @@ run `make bpf`.
   pods; the private-range fallback semantics come from here.
 - **kube-vip egress**: [documentation][kubevip-egress].
 - **Cilium egress gateway**: [documentation][cilium-egw].
-- **SRv6**: [RFC 8986][rfc8986] (network programming, `End.DT46`) and the
-  [Linux `End.DT46` patch][dt46].
+- **VXLAN**: [RFC 7348][rfc7348].
 - **Port-set sharing of an address** in the IETF world: [RFC 6346][rfc6346] (A+P) and
   [RFC 7597][rfc7597] (MAP-E).
 
@@ -242,10 +250,9 @@ run `make bpf`.
 [coil-design]: https://github.com/cybozu-go/coil/blob/main/docs/design.md
 [kubevip-egress]: https://kube-vip.io/docs/usage/egress/
 [cilium-egw]: https://docs.cilium.io/en/stable/network/egress-gateway/egress-gateway/
-[rfc8986]: https://www.rfc-editor.org/rfc/rfc8986
+[rfc7348]: https://www.rfc-editor.org/rfc/rfc7348
 [rfc6346]: https://www.rfc-editor.org/rfc/rfc6346
 [rfc7597]: https://www.rfc-editor.org/rfc/rfc7597
-[dt46]: https://lkml.iu.edu/hypermail/linux/kernel/2106.2/02516.html
 
 ## License
 

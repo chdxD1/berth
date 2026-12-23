@@ -14,7 +14,6 @@ patches:
         value:
           - agent
           - --dataplane=linux
-          - --sid-prefix=fd5e:6e61:74::/64
           - --sync-period=5s
           - --resync-period=60s
           - --drain-grace=15s

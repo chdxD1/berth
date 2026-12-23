@@ -33,7 +33,7 @@ func mkBlock(name, egress string, fam egressv1.Family, ip string, start int32, n
 	return &egressv1.PortBlock{
 		ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(-age))},
 		Spec: egressv1.PortBlockSpec{EgressNAT: egress, Family: fam, EgressIP: ip, Start: start, End: start + 511,
-			NodeName: node, NodeSID: "fd5e:6e61:74::1", NodeAddress: "fc00::1"},
+			NodeName: node, NodeAddress: "fc00::1"},
 	}
 }
 

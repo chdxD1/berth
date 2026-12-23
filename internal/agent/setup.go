@@ -128,7 +128,7 @@ func Setup(mgr ctrl.Manager, cfg Config, dp dataplane.Dataplane, opts Options) e
 	toSync := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{syncKey}
 	})
-	// Own node: any change (labels -> gateway eligibility, addresses -> SID).
+	// Own node: any change (labels -> gateway eligibility, addresses -> tunnel endpoint).
 	// Other nodes: only creation, deletion and address changes matter
 	// (exclusion list); ignore their frequent status heartbeats.
 	nodeFilter := predicate.Funcs{

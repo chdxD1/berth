@@ -34,12 +34,14 @@ table inet berth {
 	chain e0_v4 {
 		meta l4proto { tcp, udp, sctp, icmp } snat ip to 172.18.200.1:9216-9279
 	}
-	# packets for this node's SID (SRv6 return traffic from the gateway), for observability
-	counter sid_rx {
+	# return traffic decapsulated on this node (steered here by a gateway), for observability
+	counter tunnel_rx {
 	}
-	chain sid_watch {
+	chain tunnel_watch {
 		type filter hook prerouting priority raw; policy accept;
-		ip6 daddr fd5e:6e61:74::242:ac12:4 counter name "sid_rx"
+		iifname "berth-tnl" counter name "tunnel_rx"
+		iifname "berth-tnl" ip daddr != 172.18.200.1 drop
+		iifname "berth-tnl" ip6 daddr != fc00:f853:ccd:e793::c8:1 drop
 	}
 	# leak guard (forward, before nat): drop or hold what must not leave un-NATed
 	chain guard {
@@ -52,13 +54,13 @@ table inet berth {
 		type nat hook postrouting priority srcnat - 10; policy accept;
 		ip saddr @g0_v4_pods ip daddr vmap @g0_v4_dst
 	}
-	# return traffic for node w1: mark slot 149 -> table 21397 -> SID fd5e:6e61:74::242:ac12:2
+	# return traffic for node w1: mark slot 149 -> table 21397 -> VXLAN to fc00:f853:ccd:e793::2
 	chain to_n149 {
 		meta mark set meta mark and 0xffffff00 or 0x00000095
 		notrack
 		accept
 	}
-	# return traffic for node w2: mark slot 212 -> table 21460 -> SID fd5e:6e61:74::242:ac12:3
+	# return traffic for node w2: mark slot 212 -> table 21460 -> VXLAN to fc00:f853:ccd:e793::3
 	chain to_n212 {
 		meta mark set meta mark and 0xffffff00 or 0x000000d4
 		notrack
@@ -117,7 +119,7 @@ table inet berth {
 	# are not listed and stay with local conntrack
 	chain steer {
 		type filter hook prerouting priority raw; policy accept;
-		ip daddr 172.18.200.1 iifname != "berth-vrf" jump x0_v4
-		ip6 daddr fc00:f853:ccd:e793::c8:1 iifname != "berth-vrf" jump x1_v6
+		ip daddr 172.18.200.1 iifname != "berth-tnl" jump x0_v4
+		ip6 daddr fc00:f853:ccd:e793::c8:1 iifname != "berth-tnl" jump x1_v6
 	}
 }

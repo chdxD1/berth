@@ -6,6 +6,15 @@ component is restarted under traffic. Every number here comes from an actual
 run on the machine in [Test environment](#test-environment). Partial runs are
 labelled as such.
 
+**Return path of the runs.** Return traffic now travels from the gateway to
+the owning node in VXLAN ([transport.md](transport.md)); the runs with it are
+in [VXLAN return tunnel](#vxlan-return-tunnel). All other runs recorded on
+this page were made with the previous return path (IPv6-in-IPv6 from the
+gateway to an SRv6 SID of the node, decapsulated into the VRF `berth-vrf`;
+counter `sid_rx`, chain `sid_watch`). Their records are kept as they were
+measured; what they say about the outbound path, NAT, leak protection,
+restarts and announcements does not depend on the tunnel.
+
 - [Summary matrix](#summary-matrix)
 - [Destination selection (group `dest`)](#destination-selection-group-dest)
 - [Leak protection (group `leak`)](#leak-protection-group-leak)
@@ -19,6 +28,7 @@ labelled as such.
 - [Changes on the berth side](#changes-on-the-berth-side)
 - [Netlink dataplane (no `ip` / `conntrack` binaries)](#netlink-dataplane-no-ip--conntrack-binaries)
 - [Announce mode Service](#announce-mode-service)
+- [VXLAN return tunnel](#vxlan-return-tunnel)
 - [Known limitations](#known-limitations)
 
 ## Summary matrix
@@ -201,7 +211,7 @@ How to read this table:
 
 - **Chain on**: the pod starts only after its rules are in the kernel, so the
   first TCP reply arrives about 0.3 s after the first instruction (process
-  start plus one round trip through the SRv6 return path).
+  start plus one round trip through the return tunnel).
 - **Drop vs Hold with the chain on**: they look the same, because the block
   is claimed during CNI ADD. The guard never holds or drops anything in this
   scenario (all guard counters were 0).
@@ -283,6 +293,7 @@ Useful switches:
   [announcement.md](announcement.md) and [below](#announce-mode-service)).
 - `KUBE_PROXY_MODE=iptables|nftables|ipvs` sets kube-proxy's mode in the kind cluster (default: iptables).
 - `CHAIN=auto|native|off` sets how the CNI chain plugin is installed. The default is `native` for Cilium (`cni.configMap`) and `auto` otherwise; see [cni-chaining.md](cni-chaining.md).
+- `TUNNEL_FAMILY=ipv4|ipv6` starts the agents with `--tunnel-family`, i.e. chooses the underlay of the VXLAN return tunnel (default: the nodes' first InternalIP, IPv4 in kind).
 - `CILIUM_EXTRA="--set k=v"` passes extra `cilium install` settings.
 - `CALICO_VERSION` / `CILIUM_VERSION` override the pinned versions.
 
@@ -323,7 +334,7 @@ scenario once for each of these restarts:
 
 During each scenario:
 - Four long-lived TCP echo sessions run, one line every 0.2 s:
-  - v4 and v6 from a client pod on a remote source node (return traffic via SRv6 from the gateway);
+  - v4 and v6 from a client pod on a remote source node (return traffic through the tunnel from the gateway);
   - v4 and v6 from the client pod on the gateway node (gateway-local return path).
 - Both pods keep opening new TCP and UDP v4/v6 connections, one round every
   5 s. The rate is capped on purpose: TIME_WAIT conntrack entries count as
@@ -351,13 +362,13 @@ Checks per scenario (group `restart`):
 2. No new connection failed during the restart.
 3. Right after the restart, new TCP/UDP/SCTP/ICMP connections over v4 and v6
    work from both pods (the same assertions as the matrix group: EIP seen by
-   world, port in the node's own blocks, SRv6 return counted).
+   world, port in the node's own blocks, tunnelled return counted).
 4. PortBlocks are the same objects: same names and UIDs, nothing re-claimed.
 5. Per node, our dataplane is unchanged byte for byte:
    - nft table handle (detects a delete+recreate) and the stateless ruleset;
    - `berth-*` devices including ifindex (detects recreation);
    - routes, rules and proxy entries with protocol 83.
-6. The `sid_rx` nft counter of the remote source nodes did not go backwards
+6. The `tunnel_rx` nft counter of the remote source nodes did not go backwards
    (it is not reset).
 7. On every node, the CNI plugin's registrations (files under
    `/run/berth/registrations`) of pods that still exist are all still
@@ -420,10 +431,10 @@ Why it works:
   their own hook priority.
 - Calico's marks (0x10000/0x1b0000, mask 0xffff0000 by default) do not
   overlap our steering mask 0xff.
-- Felix does not touch the `berth-*` devices, routes in tables 4600/21249+,
+- Felix does not touch the `berth-*` devices, routes in tables 21249+,
   or rules with protocol 83.
-- The de-NATed return packet (in `berth-vrf`, out `cali*`) is accepted by
-  Calico's `cali-tw-*` chain as RELATED/ESTABLISHED.
+- The de-NATed return packet (in on Berth's tunnel device, out `cali*`) is
+  accepted by Calico's `cali-tw-*` chain as RELATED/ESTABLISHED.
 
 Final from-scratch run (with leak protection, CNI chain `auto`): **372 PASS / 0 FAIL / 3 XFAIL** (1794 s). Per group: alloc 8/0, matrix 24/0, negative 7/0, icmperr 6/0, bulk 6/0, failover 19/0, dest 93/0, leak 63/0/3 XFAIL, restart 144/0, final 2/0.
 
@@ -540,8 +551,8 @@ Evidence that the pod's packets never reach netfilter:
 
 Why this cannot work with the netfilter design:
 - berth's SNAT is an nft `nat` postrouting chain. Its port-block mapping
-  lives in netfilter conntrack, which also de-NATs the SRv6-decapsulated
-  return packet in the VRF's prerouting.
+  lives in netfilter conntrack, which also de-NATs the decapsulated return
+  packet in prerouting.
 - With eBPF host routing, pod egress never enters the host stack, so neither
   the SNAT nor the conntrack entry exists.
 - No Cilium masquerade exclusion can fix that:
@@ -556,7 +567,7 @@ implemented; `--bpf-divert` takes the other way):
   Cilium's BPF masquerade. That is either Cilium's own egress gateway / BPF
   NAT taught to use per-node port ranges, or a tc program of ours that runs
   *before* Cilium's `bpf_host` on the uplink and keeps its own NAT state.
-- The SRv6 decap would have to hand the de-NATed packet to Cilium's endpoint
+- The decapsulation would have to hand the de-NATed packet to Cilium's endpoint
   delivery (`bpf_lxc` ingress) with the original tuple, which means reverse
   NAT in BPF on the decap side as well, since netfilter conntrack would hold
   no entry.
@@ -569,7 +580,7 @@ The least invasive change found: keep KPR and BPF masquerade, and only turn
 off eBPF host routing. Pod traffic then goes through the host stack, where our
 nft SNAT runs at `srcnat - 10`. Cilium's BPF masquerade on eth0 leaves the
 packet alone because its source (the EIP) is not a local endpoint. The return
-path (seg6local decap -> VRF prerouting -> conntrack de-NAT -> route via
+path (decapsulation -> prerouting -> conntrack de-NAT -> route via
 `cilium_host` -> `bpf_lxc`) works unchanged.
 
 Cilium status shows `Host: Legacy` with `Masquerading: BPF`.
@@ -598,10 +609,13 @@ Candidates considered:
   native-routing CIDR) do not help, per the evidence above.
 
 In the pure-defaults run, Cilium's runtime device detection had added
-`berth-vrf` (which carries 127.0.0.1/8 for IPv4 rp_filter) to its
-KPR/masquerade devices. In the `kpr-legacy` cluster, status listed only `eth0`
-right after the run started. No check was affected either way. Operators who
-want to rule it out can pin Cilium's `devices` to the uplink (not tested).
+`berth-vrf` (the VRF of the previous return path) to its KPR/masquerade
+devices. With the VXLAN tunnel there is no such device, and `berth-tnl` is
+not picked up: Cilium lists and attaches its programs to `eth0` on a worker,
+and to `eth0` and `berth-eip` (the dummy device the egress IP is routed to)
+on the gateway node, in `kpr-legacy` and with eBPF host routing
+([below](#vxlan-return-tunnel)). No check was affected either way. Operators
+who want to rule it out can pin Cilium's `devices` to the uplink (not tested).
 
 ### Restart results (Cilium)
 
@@ -937,6 +951,79 @@ Measured in `kindnet-full-4`:
 - **Unallocated ports**: dropped and counted on whichever node received them (several with ECMP),
   nothing came back out (0 packets captured on the router / world).
 - **Convergence**: a node's dispatch existed 2-5 s after the assignment showed in the status.
+
+## VXLAN return tunnel
+
+The return path between gateway and owning node is VXLAN on UDP 4797
+between node addresses ([transport.md](transport.md)). Runs with it, each on a
+fresh cluster (`PREBUILT=1`); "IPv4" / "IPv6" is the underlay
+(`TUNNEL_FAMILY`; kind nodes list their IPv4 InternalIP first, so IPv4 is the
+default there). The egress IPs are dual stack in every run, so each run carries
+IPv4 and IPv6 packets inside the tunnel.
+
+Environment of these runs (not the machine of the runs above): Manjaro, kernel
+6.18.63, 16 CPUs; kind v0.30.0, node image k8s v1.34.0; Calico v3.33.0; Cilium
+1.20.4 (cilium CLI v0.20.2).
+
+| CNI | underlay | alloc | matrix | negative | icmperr | bulk | failover | dest | leak | metrics | restart | divert | final | total | elapsed |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| kindnet | IPv4 | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | 39/0 | 144/0 | | 2/0 | **411/0/3** | 1856 s |
+| kindnet | IPv6 | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | | | | 144/0 | | 2/0 | **216/0** | 1005 s |
+| Calico v3.33.0 (iptables, VXLANCrossSubnet pools) | IPv4 | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | | 144/0 | | 2/0 | **372/0/3** | 1819 s |
+| Calico (iptables) | IPv6 | | 24/0 | 7/0 | 6/0 | 6/0 | | | | | | | 2/0 | **45/0** | 315 s |
+| Calico eBPF, `natOutgoing` enabled, `--snat-mark=0x03000000` | IPv4 | | 24/0 | 7/0 | 6/0 | 6/0 | | 93/0 | | | | | 2/0 | **138/0** | 523 s |
+| Calico eBPF, `natOutgoing` disabled, `--bpf-divert=on --snat-mark=0x03000000` | IPv4 | | 24/0 | 5/2 | 6/0 | 6/0 | | | | | | 9/0 | 2/0 | 52/2 | 353 s |
+| Cilium 1.20.4 A: kube-proxy (`kubeproxy`) | IPv4 | 8/0 | 24/0 | 7/0 | 6/0 | 6/0 | 19/0 | 93/0 | 63/0/3 | | 144/0 | | 2/0 | **372/0/3** | 1914 s |
+| Cilium A | IPv6 | | 24/0 | 7/0 | 6/0 | 6/0 | | | | | | | 2/0 | **45/0** | 337 s |
+| Cilium B: KPR + `bpf.hostLegacyRouting=true` (`kpr-legacy`) | IPv4 | | 24/0 | 7/0 | 6/0 | 6/0 | | 93/0 | | | 125/1 | | 2/0 | 263/1 | 1191 s |
+| Cilium B `kpr-legacy`, second fresh cluster | IPv4 | | 24/0 | | | | | | | | 126/0 | | 2/0 | **152/0** | 959 s |
+| Cilium KPR, eBPF host routing, veth, `--bpf-divert=on` | IPv4 | | 24/0 | 7/0 | 6/0 | 6/0 | | 93/0 | | | 126/0 | 9/0 | 2/0 | **273/0** | 1203 s |
+| Cilium KPR, eBPF host routing, netkit, `--bpf-divert=on` | IPv4 | | 24/0 | 7/0 | 6/0 | 6/0 | | | | | | 9/0 | 2/0 | **54/0** | 368 s |
+
+Cells are PASS/FAIL/XFAIL; an empty cell is a group that was not run. The
+XFAILs are the "chain off + Drop" rounds, as [above](#summary-matrix).
+
+- **Same counts as with the previous return path** wherever the same groups
+  were run: kindnet 411/0/3, Calico and Cilium A 372/0/3 (without `metrics`),
+  Calico eBPF 138/0. The matrix group requires, for every pod that is not on
+  the gateway node, that the owning node's `tunnel_rx` counter (packets that
+  entered on `berth-tnl`) grew during the check.
+- **Path MTU**: on kindnet (pod MTU 1500), after the bulk group the world's
+  route to the egress IP shows MTU 1450 over the IPv4 and 1430 over the IPv6
+  underlay, for both families inside (the harness prints `world PMTU towards
+  EIP`). With Cilium the world learned 1430 over the IPv6 underlay and
+  nothing over IPv4; with Calico nothing in either run: the packets fit,
+  presumably because these CNIs give pods a smaller MTU for their own
+  overlay (not checked on the nodes). The 500 kB download passed in all runs.
+- **Restart group**: no established session had an echo gap above 0.29 s in
+  any scenario of any run, and none had a retransmission (bound 1.0 s; the
+  host has 16 CPUs, the earlier one had 2). The
+  "dataplane unchanged" check of that group covers `berth-tnl` (same
+  ifindex, i.e. not recreated) and the tunnel and throw routes.
+- **Next to the CNI's devices** (recorded during the matrix group):
+  `berth-tnl` (`vxlan external ... dstport 4797`) beside `vxlan.calico` /
+  `vxlan-v6.calico` (dstport 4789) and beside `cilium_vxlan`; no transmit or
+  receive errors on either. With Cilium's kube-proxy replacement
+  (`bpftool net show` in the Cilium agent): programs on `eth0`, `cilium_host`,
+  `cilium_net`, `cilium_vxlan`, on the gateway node also `berth-eip`; none on
+  `berth-tnl`. With `--bpf-divert=on`: `berth_divert` ahead of
+  `cil_to_netdev` on `eth0`'s egress.
+- **The three FAILs** are not about the tunnel:
+  - Calico eBPF with `natOutgoing` disabled, negative 5/2: the unselected
+    pod leaves with its pod IP, which is what that pool setting means; the
+    same result as before ([calico-ebpf.md](calico-ebpf.md), runs 9 and 11).
+  - Cilium B, restart 125/1: in the `controller` scenario one of the eight new
+    connections of the pod **on the gateway node** got no reply (SCTP over
+    IPv6). Replies to that pod do not pass the tunnel (the gateway keeps its
+    own blocks). Not reproduced on a second fresh cluster (restart 126/0);
+    single late SCTP probes were seen on Cilium before
+    ([earlier runs](#summary-matrix)).
+- **Not run with the VXLAN tunnel**: the announce mode Service groups
+  (`svc-*`; they need root on the host, which this environment did not have).
+  Steering in that mode uses the same routes and device; the root test
+  `TestNetnsServiceMode` sends real packets through `berth-tnl` on a real
+  kernel (steered, own block, no block; egress IP local and not local) and
+  passes. `metrics` was run on kindnet only.
 
 ## Known limitations
 

@@ -11,13 +11,15 @@ package dataplane
 //   - route dumps: only the fields the diff needs are decoded (plus the next
 //     hop, for verification), so a foreign route with an attribute the
 //     library cannot decode never breaks Apply;
-//   - the ip6 lwtunnel encap (the library's encoder writes a malformed SRC
-//     attribute when Src is unset and its decoder fails on TC / FLAGS);
-//   - proxy neighbour entries (the library neither sets nor reads
-//     NDA_PROTOCOL).
+//   - the ip / ip6 lwtunnel encaps (the library has no type for the first;
+//     for the second its encoder writes a malformed SRC attribute when Src
+//     is unset and its decoder fails on TC / FLAGS);
+//   - neighbour entries, proxy and permanent (the library neither sets nor
+//     reads NDA_PROTOCOL).
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -30,9 +32,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// seg6localActionEndDT46 is SEG6_LOCAL_ACTION_END_DT46 (not defined by the
-// library).
-const seg6localActionEndDT46 = 16
+// LWTUNNEL_IP_* (not defined by the library; LWTUNNEL_IP6_* are).
+const (
+	lwtunnelIPID  = 1
+	lwtunnelIPDst = 2
+	lwtunnelIPTTL = 4
+)
+
+// tunnelCsum is TUNNEL_CSUM as LWTUNNEL_IP6_FLAGS carries it (big endian).
+const tunnelCsum = 0x0001
+
+// in6AddrGenModeNone is IN6_ADDR_GEN_MODE_NONE.
+const in6AddrGenModeNone = 1
 
 // ndaProtocol is NDA_PROTOCOL.
 const ndaProtocol = 12
@@ -98,8 +109,8 @@ func (rtnl) Links(context.Context) ([]LinkFact, error) {
 		if len(at.HardwareAddr) > 0 {
 			lf.MAC = at.HardwareAddr.String()
 		}
-		if v, ok := l.(*netlink.Vrf); ok {
-			lf.Table = int(v.Table)
+		if v, ok := l.(*netlink.Vxlan); ok {
+			lf.Port = v.Port
 		}
 		out = append(out, lf)
 	}
@@ -151,7 +162,7 @@ func decodeRoute(fam int, m []byte) (kRoute, bool) {
 		return kRoute{}, false
 	}
 	r := kRoute{Protocol: msg.Protocol, Type: msg.Type}
-	r.Family, r.Table = fam, int(msg.Table)
+	r.Family, r.Table, r.Throw = fam, int(msg.Table), msg.Type == unix.RTN_THROW
 	var dst netip.Addr
 	var encType uint16
 	var encap []byte
@@ -198,33 +209,25 @@ func decodeEncap(r *Route, typ uint16, b []byte) {
 	if err != nil {
 		return
 	}
+	idAttr, dstAttr, ttlAttr := lwtunnelIPID, lwtunnelIPDst, lwtunnelIPTTL
 	switch typ {
-	case nl.LWTUNNEL_ENCAP_SEG6_LOCAL:
-		action, vrf := 0, 0
-		for _, a := range attrs {
-			switch a.Attr.Type {
-			case nl.SEG6_LOCAL_ACTION:
-				if len(a.Value) >= 4 {
-					action = int(ne.Uint32(a.Value))
-				}
-			case nl.SEG6_LOCAL_VRFTABLE:
-				if len(a.Value) >= 4 {
-					vrf = int(ne.Uint32(a.Value))
-				}
-			}
-		}
-		if action == seg6localActionEndDT46 {
-			r.DT46VRFTable = vrf
-		}
+	case nl.LWTUNNEL_ENCAP_IP:
 	case nl.LWTUNNEL_ENCAP_IP6:
-		for _, a := range attrs {
-			switch a.Attr.Type {
-			case nl.LWTUNNEL_IP6_DST:
-				r.EncapDst = addrFromIP(a.Value)
-			case nl.LWTUNNEL_IP6_HOPLIMIT:
-				if len(a.Value) >= 1 {
-					r.EncapHopLimit = a.Value[0]
-				}
+		idAttr, dstAttr, ttlAttr = nl.LWTUNNEL_IP6_ID, nl.LWTUNNEL_IP6_DST, nl.LWTUNNEL_IP6_HOPLIMIT
+	default:
+		return
+	}
+	for _, a := range attrs {
+		switch int(a.Attr.Type) {
+		case idAttr:
+			if len(a.Value) >= 8 {
+				r.EncapID = uint32(binary.BigEndian.Uint64(a.Value))
+			}
+		case dstAttr:
+			r.EncapDst = addrFromIP(a.Value)
+		case ttlAttr:
+			if len(a.Value) >= 1 {
+				r.EncapTTL = a.Value[0]
 			}
 		}
 	}
@@ -298,7 +301,80 @@ func (rtnl) Owned(_ context.Context, fam int) (Current, error) {
 	if err != nil {
 		return c, fmt.Errorf("listing proxy neighbour entries: %w", err)
 	}
+	c.Neighs, err = dumpNeighs(fam, names)
+	if err != nil {
+		return c, fmt.Errorf("listing neighbour entries: %w", err)
+	}
 	return c, nil
+}
+
+// dumpNeighs lists the neighbour entries of family fam with protocol
+// RouteProto (proxy entries are not part of this dump).
+func dumpNeighs(fam int, names map[int]string) ([]Neigh, error) {
+	return retryIntr(func() ([]Neigh, error) {
+		req := nl.NewNetlinkRequest(unix.RTM_GETNEIGH, unix.NLM_F_DUMP)
+		req.AddData(&netlink.Ndmsg{Family: uint8(nlFamily(fam))})
+		var out []Neigh
+		err := req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWNEIGH, func(m []byte) bool {
+			if len(m) < unix.SizeofNdMsg {
+				return true
+			}
+			idx := int(int32(ne.Uint32(m[4:8])))
+			attrs, err := nl.ParseRouteAttr(m[unix.SizeofNdMsg:])
+			if err != nil {
+				return true
+			}
+			var dst netip.Addr
+			var mac net.HardwareAddr
+			var proto uint8
+			for _, a := range attrs {
+				switch a.Attr.Type {
+				case unix.NDA_DST:
+					dst = addrFromIP(a.Value)
+				case unix.NDA_LLADDR:
+					mac = net.HardwareAddr(a.Value)
+				case ndaProtocol:
+					if len(a.Value) >= 1 {
+						proto = a.Value[0]
+					}
+				}
+			}
+			if proto == RouteProto && dst.IsValid() {
+				out = append(out, Neigh{Addr: dst, MAC: mac.String(), Dev: names[idx]})
+			}
+			return true
+		})
+		return out, err
+	})
+}
+
+// neighRequest sends "ip neigh replace ADDR lladdr MAC dev DEV nud permanent
+// protocol P" or "ip neigh del ADDR dev DEV".
+func neighRequest(x Neigh, add bool) error {
+	l, err := netlink.LinkByName(x.Dev)
+	if err != nil {
+		return err
+	}
+	var req *nl.NetlinkRequest
+	msg := &netlink.Ndmsg{Family: uint8(nlFamily(famOf(x.Addr))), Index: uint32(l.Attrs().Index)}
+	if add {
+		req = nl.NewNetlinkRequest(unix.RTM_NEWNEIGH, unix.NLM_F_CREATE|unix.NLM_F_REPLACE|unix.NLM_F_ACK)
+		msg.State = unix.NUD_PERMANENT
+	} else {
+		req = nl.NewNetlinkRequest(unix.RTM_DELNEIGH, unix.NLM_F_ACK)
+	}
+	req.AddData(msg)
+	req.AddData(nl.NewRtAttr(unix.NDA_DST, x.Addr.AsSlice()))
+	if add {
+		mac, err := net.ParseMAC(x.MAC)
+		if err != nil {
+			return err
+		}
+		req.AddData(nl.NewRtAttr(unix.NDA_LLADDR, mac))
+		req.AddData(nl.NewRtAttr(ndaProtocol, []byte{RouteProto}))
+	}
+	_, err = req.Execute(unix.NETLINK_ROUTE, 0)
+	return err
 }
 
 // dumpProxies lists the proxy neighbour entries of family fam with protocol
@@ -361,36 +437,52 @@ func proxyRequest(x Proxy, add bool) error {
 	return err
 }
 
-// ip6Encap is "encap ip6 dst Dst hoplimit HopLimit" (LWTUNNEL_ENCAP_IP6),
-// encoded like iproute2 does: only the attributes given.
-type ip6Encap struct {
-	Dst      netip.Addr
-	HopLimit uint8
+// tunnelEncap is "encap ip id ID dst Dst ttl TTL" (LWTUNNEL_ENCAP_IP) or, for
+// an IPv6 Dst, "encap ip6 id ID dst Dst hoplimit TTL csum"
+// (LWTUNNEL_ENCAP_IP6), encoded like iproute2 does: only the attributes
+// given.
+type tunnelEncap struct {
+	Dst netip.Addr
+	ID  uint32
+	TTL uint8
 }
 
-func (e *ip6Encap) Type() int { return nl.LWTUNNEL_ENCAP_IP6 }
+func (e *tunnelEncap) Type() int {
+	if e.Dst.Is4() {
+		return nl.LWTUNNEL_ENCAP_IP
+	}
+	return nl.LWTUNNEL_ENCAP_IP6
+}
 
-func (e *ip6Encap) Decode(b []byte) error {
+func (e *tunnelEncap) Decode(b []byte) error {
 	var r Route
-	decodeEncap(&r, nl.LWTUNNEL_ENCAP_IP6, b)
-	e.Dst, e.HopLimit = r.EncapDst, r.EncapHopLimit
+	decodeEncap(&r, uint16(e.Type()), b)
+	e.Dst, e.ID, e.TTL = r.EncapDst, r.EncapID, r.EncapTTL
 	return nil
 }
 
-func (e *ip6Encap) Encode() ([]byte, error) {
-	if !e.Dst.Is6() {
-		return nil, fmt.Errorf("ip6 encap needs an IPv6 destination, got %v", e.Dst)
+func (e *tunnelEncap) Encode() ([]byte, error) {
+	if !e.Dst.IsValid() {
+		return nil, fmt.Errorf("tunnel encap needs a destination")
 	}
-	b := nl.NewRtAttr(nl.LWTUNNEL_IP6_DST, e.Dst.AsSlice()).Serialize()
-	return append(b, nl.NewRtAttr(nl.LWTUNNEL_IP6_HOPLIMIT, []byte{e.HopLimit}).Serialize()...), nil
+	id := binary.BigEndian.AppendUint64(nil, uint64(e.ID))
+	if e.Dst.Is4() {
+		b := nl.NewRtAttr(lwtunnelIPID, id).Serialize()
+		b = append(b, nl.NewRtAttr(lwtunnelIPDst, e.Dst.AsSlice()).Serialize()...)
+		return append(b, nl.NewRtAttr(lwtunnelIPTTL, []byte{e.TTL}).Serialize()...), nil
+	}
+	b := nl.NewRtAttr(nl.LWTUNNEL_IP6_ID, id).Serialize()
+	b = append(b, nl.NewRtAttr(nl.LWTUNNEL_IP6_DST, e.Dst.AsSlice()).Serialize()...)
+	b = append(b, nl.NewRtAttr(nl.LWTUNNEL_IP6_HOPLIMIT, []byte{e.TTL}).Serialize()...)
+	return append(b, nl.NewRtAttr(nl.LWTUNNEL_IP6_FLAGS, binary.BigEndian.AppendUint16(nil, tunnelCsum)).Serialize()...), nil
 }
 
-func (e *ip6Encap) String() string {
-	return fmt.Sprintf("ip6 dst %s hoplimit %d", e.Dst, e.HopLimit)
+func (e *tunnelEncap) String() string {
+	return strings.Join(Route{EncapDst: e.Dst, EncapID: e.ID, EncapTTL: e.TTL}.Spec()[1:], " ")
 }
 
-func (e *ip6Encap) Equal(x netlink.Encap) bool {
-	o, ok := x.(*ip6Encap)
+func (e *tunnelEncap) Equal(x netlink.Encap) bool {
+	o, ok := x.(*tunnelEncap)
 	return ok && *o == *e
 }
 
@@ -402,6 +494,10 @@ func ipNet(p netip.Prefix) *net.IPNet {
 // without a gateway get scope link.
 func toNetlinkRoute(r Route) (*netlink.Route, error) {
 	nr := &netlink.Route{Dst: ipNet(r.Dst.Masked()), Table: r.Table, Protocol: RouteProto, Family: nlFamily(r.Family), Type: unix.RTN_UNICAST}
+	if r.Throw {
+		nr.Type = unix.RTN_THROW
+		return nr, nil
+	}
 	if r.Dev != "" {
 		l, err := netlink.LinkByName(r.Dev)
 		if err != nil {
@@ -411,15 +507,12 @@ func toNetlinkRoute(r Route) (*netlink.Route, error) {
 	}
 	if r.Via.IsValid() {
 		nr.Gw = r.Via.AsSlice()
+		if r.Via.Is4() && r.Dev != "" {
+			nr.Flags |= int(netlink.FLAG_ONLINK)
+		}
 	}
-	switch {
-	case r.DT46VRFTable != 0:
-		e := &netlink.SEG6LocalEncap{Action: seg6localActionEndDT46, VrfTable: r.DT46VRFTable}
-		e.Flags[nl.SEG6_LOCAL_ACTION] = true
-		e.Flags[nl.SEG6_LOCAL_VRFTABLE] = true
-		nr.Encap = e
-	case r.EncapDst.IsValid():
-		nr.Encap = &ip6Encap{Dst: r.EncapDst, HopLimit: r.EncapHopLimit}
+	if r.EncapDst.IsValid() {
+		nr.Encap = &tunnelEncap{Dst: r.EncapDst, ID: r.EncapID, TTL: r.EncapTTL}
 	}
 	if r.Family == 4 && !r.Via.IsValid() {
 		nr.Scope = netlink.SCOPE_LINK
@@ -454,20 +547,28 @@ func do(op Op) error {
 	switch op.Kind {
 	case OpLinkAdd:
 		la := netlink.LinkAttrs{Name: op.Link.Name}
-		var l netlink.Link
 		switch op.Link.Kind {
-		case "vrf":
-			l = &netlink.Vrf{LinkAttrs: la, Table: uint32(op.Link.Table)}
 		case "dummy":
-			l = &netlink.Dummy{LinkAttrs: la}
-		case "ip6tnl":
-			// collect_md ("external"); like iproute2, no other attribute is
-			// sent, so the kernel default proto 0 ("any") applies
-			l = &netlink.Ip6tnl{LinkAttrs: la, FlowBased: true}
+			return netlink.LinkAdd(&netlink.Dummy{LinkAttrs: la})
+		case "vxlan":
+			mac, err := net.ParseMAC(op.Link.MAC)
+			if err != nil {
+				return err
+			}
+			la.HardwareAddr = mac
+			// collect_md ("external"): the route's encap supplies the remote
+			// address and VNI, received packets of any VNI are accepted
+			l := &netlink.Vxlan{LinkAttrs: la, FlowBased: true, Port: op.Link.Port}
+			if err := netlink.LinkAdd(l); err != nil {
+				return err
+			}
+			// no link-local address: the neighbour discovery and MLD packets
+			// it brings could not be sent (no tunnel destination) and would
+			// only count as transmit errors
+			return netlink.LinkSetIP6AddrGenMode(l, in6AddrGenModeNone)
 		default:
 			return fmt.Errorf("unsupported link kind %q", op.Link.Kind)
 		}
-		return netlink.LinkAdd(l)
 	case OpLinkDel:
 		l, err := netlink.LinkByName(op.Link.Name)
 		if err != nil {
@@ -496,10 +597,11 @@ func do(op Op) error {
 		}
 		a := &netlink.Addr{IPNet: &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}}
 		if p.Addr().Is4() {
-			// like iproute2: no broadcast address unless asked for, and
-			// host scope for 127.0.0.0/8
+			// no broadcast address (like iproute2 unless asked for), and
+			// host scope for a link-local address: it only has to exist
+			// (TunnelAddr) and must never be chosen as a source address
 			a.Broadcast = net.IPv4zero.To4()
-			if p.Addr().As4()[0] == 127 {
+			if p.Addr().IsLinkLocalUnicast() {
 				a.Scope = unix.RT_SCOPE_HOST
 			}
 		}
@@ -522,6 +624,10 @@ func do(op Op) error {
 		return proxyRequest(op.Proxy, true)
 	case OpProxyDel:
 		return proxyRequest(op.Proxy, false)
+	case OpNeighReplace:
+		return neighRequest(op.Neigh, true)
+	case OpNeighDel:
+		return neighRequest(op.Neigh, false)
 	}
 	return fmt.Errorf("unknown operation %d", op.Kind)
 }

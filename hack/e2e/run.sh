@@ -11,6 +11,8 @@
 #   CHAIN=auto|native|off           # CNI chain plugin installation (default: native for Cilium, else auto)
 #   BPF_DIVERT=1                    # start the agents with --bpf-divert=on (tcx divert; Cilium eBPF host
 #                                   #   routing, netkit, Calico eBPF without natOutgoing; docs/cilium-ebpf.md)
+#   TUNNEL_FAMILY=ipv4|ipv6         # underlay of the VXLAN return tunnel (--tunnel-family; default: the nodes'
+#                                   #   first InternalIP, IPv4 in kind)
 #
 # Groups of checks (PASS/FAIL/XFAIL per check, summary table at the end, exit 1
 # on any FAIL): alloc, matrix, negative, icmperr, bulk, failover, dest
@@ -213,7 +215,7 @@ matrix_check() {
   if [ "$f" = 4 ]; then eip=$EIP4; fam=IPv4; else eip=$EIP6; fam=IPv6; fi
   blocks=$(blocks_of "$n" "$fam" | xargs)
   gw=$(gateway_node)
-  before=$(sid_rx "$n")
+  before=$(tunnel_rx "$n")
   if [ "$proto" = icmp ]; then
     read -r out addr port < <(ping_seen "$pod" "$f" "$eip")
     [ "$out" = reply ] || why+=" no-echo-reply"
@@ -223,14 +225,14 @@ matrix_check() {
     [[ "$port" =~ ^[0-9]+$ ]] || why+=" no-reply"
   fi
   addr=$(canon "$addr")
-  after=$(sid_rx "$n")
+  after=$(tunnel_rx "$n")
   [ "$addr" = "$eip" ] || why+=" world-saw=$addr"
   { [[ "$port" =~ ^[0-9]+$ ]] && in_blocks "$port" "$blocks"; } || why+=" port/id=$port-not-in-own-blocks[$blocks]"
   if [ "$n" = "$gw" ]; then
     path="local(gateway)"
   else
-    path="srv6 rx +$((after-before))"
-    (( after > before )) || why+=" no-SRv6-return(sid_rx $before->$after)"
+    path="tunnel rx +$((after-before))"
+    (( after > before )) || why+=" no-tunnel-return(tunnel_rx $before->$after)"
   fi
   if [ -z "$why" ]; then
     mrecord "$g" "$n v$f $proto" PASS "world saw $addr port/id $port in [$blocks], $path"
@@ -419,11 +421,11 @@ phase_bulk() {
     case $n in "$W1") pod=client-w1;; "$W2") pod=client-w2;; *) pod=client-cp;; esac
     for f in 4 6; do
       if [ "$f" = 4 ]; then dst=$WORLD4; else dst="[$WORLD6]"; fi
-      before=$(sid_rx "$n")
+      before=$(tunnel_rx "$n")
       bytes=$(kcn exec "$pod" -- sh -c "timeout 20 socat -T5 -u TCP$f:$dst:9003 - | wc -c" 2>/dev/null | tr -d ' ')
-      after=$(sid_rx "$n")
+      after=$(tunnel_rx "$n")
       det="got ${bytes:-0} bytes"
-      [ "$n" = "$(gateway_node)" ] || det+=", srv6 rx +$((after-before))"
+      [ "$n" = "$(gateway_node)" ] || det+=", tunnel rx +$((after-before))"
       check $g "$n v$f bulk" "$det" test "${bytes:-0}" = "$BULK_BYTES"
     done
   done
@@ -571,7 +573,7 @@ EOF
 #   - PortBlocks are the same objects (names + UIDs: nothing re-claimed)
 #   - our nft table (same handle, same rules), devices (same ifindex), routes,
 #     rules and proxy entries unchanged on every node (when the gateway stayed)
-#   - the sid_rx nft counters of the remote source nodes were not reset
+#   - the tunnel_rx nft counters of the remote source nodes were not reset
 # Timestamps are kernel uptime (/proc/uptime, 10 ms resolution), which pods,
 # nodes and the host share.
 RS_INTERVAL=0.2                 # echo period of the restart sessions (s)
@@ -747,7 +749,7 @@ rs_scenario() {
   for pod in "$spod" "$gpod"; do for f in 4 6; do rs_session_start "$pod" "$f" "$tag"; done; rs_probe_start "$pod" "$tag"; done
   for n in "$src" "$gw"; do rs_session_start "$(plain_pod_on "$n")" 4 "$tag-ctl"; done
   local -A dp0 sid0
-  for n in "$CP" "$W1" "$W2"; do dp0[$n]=$(rs_dp_snapshot "$n"); sid0[$n]=$(sid_rx "$n"); done
+  for n in "$CP" "$W1" "$W2"; do dp0[$n]=$(rs_dp_snapshot "$n"); sid0[$n]=$(tunnel_rx "$n"); done
   local blk0; blk0=$(rs_blocks_snapshot)
   sleep 3
   local pre_ok=1
@@ -832,13 +834,13 @@ rs_scenario() {
     check $g "$sc: dataplane unchanged $n" "$(echo "$dp1" | wc -l) lines (nft table handle, rules, devices+ifindex, routes, rules, proxies)${diff:+; diff: $diff}" test -z "$diff"
   done
   # the remote source node carries the sessions (counter > 0 before); other
-  # non-gateway nodes are checked when they had received SRv6 traffic before
+  # non-gateway nodes are checked when they had received tunnelled return traffic before
   local s1
   for n in "$CP" "$W1" "$W2"; do
     [ "$n" = "$gw" ] || [ "$n" = "$gw1" ] && continue
     [ "$n" = "$src" ] || (( ${sid0[$n]:-0} > 0 )) || continue
-    s1=$(sid_rx "$n")
-    check $g "$sc: sid_rx counter kept $n" "${sid0[$n]} -> $s1" test "$s1" -ge "${sid0[$n]}" -a "${sid0[$n]}" -gt 0
+    s1=$(tunnel_rx "$n")
+    check $g "$sc: tunnel_rx counter kept $n" "${sid0[$n]} -> $s1" test "$s1" -ge "${sid0[$n]}" -a "${sid0[$n]}" -gt 0
   done
 }
 

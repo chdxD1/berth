@@ -70,7 +70,7 @@ via the netkit API; "TCX on every other interface").
   `world -> EIP:port` for a flow it does not know, creates a new BPF CT entry flagged `skip-fib`
   (`calico-bpf conntrack dump --raw`: `172.18.255.235:26048 <-> 172.18.255.245:9001 ... Flags: 0x8108
   skip-fib B-A`) and passes it to the stack; Berth's raw `steer` chain encapsulates it to the owner.
-  On the owner, the outer IPv6 packet goes to the stack (destination local), decapsulation and
+  On the owner, the outer packet goes to the stack (destination local), decapsulation and
   conntrack reverse NAT happen in the stack (the inner packet never meets a Calico HEP program), and
   the `cali*` egress program (`to-WEP`) matches the pod's own entry `pod -> world` created by
   `from-WEP`, i.e. a reply. **Calico never needs to have seen the EIP tuple on the owner.**
@@ -214,6 +214,14 @@ version of the same program attached by hand before it became part of the agent 
 | 5 | natOutgoing off + divert (proof of concept), `RETURN_MARK=0` | matrix | **20/6** (matrix 18/6, the same gateway-local six) |
 | 6 | natOutgoing off + divert (proof of concept), `RETURN_MARK=0x03000000` | matrix negative icmperr bulk | **43/2**: matrix 24/0, negative 5/2 (unselected pods keep their pod IP: no natOutgoing), icmperr 6/0, bulk 6/0, final 2/0 |
 | 9 | natOutgoing off, integrated agent with `--bpf-divert=on --snat-mark=0x03000000` (fresh cluster, `CALICO_MODE=bpf CALICO_NAT_OUTGOING=Disabled BPF_DIVERT=1 PREBUILT=1`) | matrix negative icmperr bulk | **52/2** (412 s): matrix 24/0, negative 5/2 (as in run 6: the unselected pod's v4 and v6 connections time out, it leaves with its pod IP), icmperr 6/0, bulk 6/0, divert 9/0 (program pinned on `eth0`, 156-161 packets diverted per node, as many returned, 0 leak drops, 0 re-attachments), final 2/0 |
+
+Runs 1-9 used the previous return path (IPv6-in-IPv6 to an SRv6 SID). With the VXLAN tunnel
+([transport.md](transport.md); fresh clusters, kernel 6.18):
+
+| run | configuration | groups | result |
+|---|---|---|---|
+| 10 | natOutgoing on, `--snat-mark=0x03000000` | matrix negative icmperr bulk dest | **138/0** (523 s): matrix 24/0, negative 7/0, icmperr 6/0, bulk 6/0, dest 93/0, final 2/0. `berth-tnl` (UDP 4797) beside `vxlan.calico` (UDP 4789) |
+| 11 | natOutgoing off, `--bpf-divert=on --snat-mark=0x03000000` | matrix negative icmperr bulk | **52/2** (353 s), the same as run 9: matrix 24/0, negative 5/2 (the unselected pod leaves with its pod IP), icmperr 6/0, bulk 6/0, divert 9/0, final 2/0 |
 
 The three FAILs of run 3:
 - dest "coil: default dest+bypass: v4 icmp to WORLD -> node": the ping got its reply, but world's

@@ -6,7 +6,7 @@ package dataplane
 // The Linux dataplane: a thin execution layer around the pure Render /
 // MakePlan / planNFT functions. The nftables table is read and updated over
 // nfnetlink (NFT, one atomic batch per update), devices, routes, rules and
-// proxy neighbour entries are programmed over rtnetlink (Netlink), conntrack
+// neighbour entries are programmed over rtnetlink (Netlink), conntrack
 // is read and cleaned over ctnetlink (Conntrack), sysctls are written under
 // /proc/sys. No external binary is executed. All host access goes through
 // these interfaces so tests can fake it.
@@ -153,6 +153,7 @@ func (l *Linux) Current(ctx context.Context) (Current, error) {
 		c.Routes = append(c.Routes, o.Routes...)
 		c.Rules = append(c.Rules, o.Rules...)
 		c.Proxies = append(c.Proxies, o.Proxies...)
+		c.Neighs = append(c.Neighs, o.Neighs...)
 	}
 	return c, nil
 }
@@ -332,7 +333,7 @@ func (l *Linux) Usage(ctx context.Context, egressIP netip.Addr, r PortRange) (in
 }
 
 // Cleanup implements Dataplane: removes the nft table, every route / rule /
-// proxy entry with protocol RouteProto and every berth-* device. Sysctls are
+// neighbour entry with protocol RouteProto and every berth-* device. Sysctls are
 // left as they are.
 func (l *Linux) Cleanup(ctx context.Context) error {
 	l.mu.Lock()

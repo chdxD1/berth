@@ -147,14 +147,14 @@ func TestFirstPodClaimsBlock(t *testing.T) {
 		t.Fatalf("want %s got %v", name, bl)
 	}
 	if b.Spec.NodeName != "n1" || b.Spec.Family != egressv1.FamilyIPv4 || b.Spec.EgressIP != "172.18.0.200" ||
-		int(b.Spec.End) != start+511 || b.Spec.NodeSID != "fd5e:6e61:74::242:ac12:3" || b.Spec.NodeAddress != "fc00:f853:ccd:e793:0:242:ac12:3" {
+		int(b.Spec.End) != start+511 || b.Spec.NodeAddress != "192.168.0.1" {
 		t.Fatalf("spec: %+v", b.Spec)
 	}
 	if len(b.OwnerReferences) != 2 || b.OwnerReferences[0].Kind != "Node" || b.OwnerReferences[1].Kind != "EgressNAT" {
 		t.Fatalf("owners: %+v", b.OwnerReferences)
 	}
 	st := e.state()
-	if st.NodeName != "n1" || st.LocalSID != netip.MustParseAddr("fd5e:6e61:74::242:ac12:3") || len(st.Egresses) != 1 {
+	if st.NodeName != "n1" || len(st.Egresses) != 1 {
 		t.Fatalf("state: %+v", st)
 	}
 	fs := st.Egresses[0].Families
@@ -198,7 +198,7 @@ func TestCollisionTriesNextCandidate(t *testing.T) {
 	other := &egressv1.PortBlock{
 		ObjectMeta: metav1.ObjectMeta{Name: alloc.BlockName("web", 4, first)},
 		Spec: egressv1.PortBlockSpec{EgressNAT: "web", Family: egressv1.FamilyIPv4, EgressIP: "172.18.0.200",
-			Start: int32(first), End: int32(first + 511), NodeName: "n2", NodeSID: "fd5e:6e61:74::2", NodeAddress: "fc00::2"},
+			Start: int32(first), End: int32(first + 511), NodeName: "n2", NodeAddress: "fc00::2"},
 	}
 	e := newEnv(t, append(baseObjs(), other, pod("p1", "n1", "10.244.1.5", map[string]string{"app": "web"}))...)
 	e.sync()
@@ -415,13 +415,13 @@ func TestGatewayStateIncludesRemoteBlocks(t *testing.T) {
 	remote := &egressv1.PortBlock{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-v4-2048"},
 		Spec: egressv1.PortBlockSpec{EgressNAT: "web", Family: egressv1.FamilyIPv4, EgressIP: "172.18.0.200",
-			Start: 2048, End: 2559, NodeName: "n2", NodeSID: "fd5e:6e61:74::2", NodeAddress: "fc00::2"},
+			Start: 2048, End: 2559, NodeName: "n2", NodeAddress: "fc00::2"},
 		Status: egressv1.PortBlockStatus{State: egressv1.BlockDraining},
 	}
 	v6 := &egressv1.PortBlock{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-v6-1024"},
 		Spec: egressv1.PortBlockSpec{EgressNAT: "web", Family: egressv1.FamilyIPv6, EgressIP: "fc00:f853:ccd:e793::200",
-			Start: 1024, End: 1535, NodeName: "n3", NodeSID: "fd5e:6e61:74::3", NodeAddress: "fc00::3"},
+			Start: 1024, End: 1535, NodeName: "n3", NodeAddress: "fc00::3"},
 	}
 	e := newEnv(t, append(baseObjs(), remote, v6)...)
 	e.el.leader["web"] = true
@@ -438,7 +438,7 @@ func TestGatewayStateIncludesRemoteBlocks(t *testing.T) {
 		t.Fatal("not gateway")
 	}
 	if len(f4.RemoteBlocks) != 1 || f4.RemoteBlocks[0].NodeName != "n2" || f4.RemoteBlocks[0].Range != ar(2048, 2559) ||
-		f4.RemoteBlocks[0].NodeSID != netip.MustParseAddr("fd5e:6e61:74::2") || f4.RemoteBlocks[0].NodeAddr != netip.MustParseAddr("fc00::2") {
+		f4.RemoteBlocks[0].NodeAddr != netip.MustParseAddr("fc00::2") {
 		t.Fatalf("v4 remote: %+v", f4.RemoteBlocks)
 	}
 	if len(f6.RemoteBlocks) != 1 || f6.RemoteBlocks[0].NodeName != "n3" {
@@ -498,7 +498,7 @@ func TestRangeExhaustedEmitsEvent(t *testing.T) {
 		objs = append(objs, &egressv1.PortBlock{
 			ObjectMeta: metav1.ObjectMeta{Name: alloc.BlockName("web", 4, int(s))},
 			Spec: egressv1.PortBlockSpec{EgressNAT: "web", Family: egressv1.FamilyIPv4, EgressIP: "172.18.0.200",
-				Start: s, End: s + 511, NodeName: "n2", NodeSID: "fd5e:6e61:74::2", NodeAddress: "fc00::2"},
+				Start: s, End: s + 511, NodeName: "n2", NodeAddress: "fc00::2"},
 		})
 	}
 	e := newEnv(t, objs...)
@@ -551,6 +551,23 @@ func TestOverlayBridgesStaleCache(t *testing.T) {
 }
 
 var _ = coordv1.Lease{}
+
+// The tunnel endpoint is the node's first InternalIP, or its first one of
+// the family --tunnel-family names.
+func TestNodeTunnelAddr(t *testing.T) {
+	n := node("n1", "fc00::1", nil)
+	n.Status.Addresses = append([]corev1.NodeAddress{{Type: corev1.NodeExternalIP, Address: "203.0.113.9"},
+		{Type: corev1.NodeInternalIP, Address: "fe80::1"}}, n.Status.Addresses...)
+	for fam, want := range map[int]string{0: "192.168.0.1", 4: "192.168.0.1", 6: "fc00::1"} {
+		if got, ok := nodeTunnelAddr(n, fam); !ok || got.String() != want {
+			t.Errorf("family %d: got %v %v, want %s", fam, got, ok, want)
+		}
+	}
+	n.Status.Addresses = n.Status.Addresses[:3] // no IPv6 InternalIP but the link-local one
+	if got, ok := nodeTunnelAddr(n, 6); ok {
+		t.Errorf("IPv6 on a node without one: %v", got)
+	}
+}
 
 func TestNodeInternalIPsExcluded(t *testing.T) {
 	other := node("n2", "fc00::2", nil)
@@ -648,7 +665,7 @@ func TestServiceModeSteering(t *testing.T) {
 	remote := &egressv1.PortBlock{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-v4-2048"},
 		Spec: egressv1.PortBlockSpec{EgressNAT: "web", Family: egressv1.FamilyIPv4, EgressIP: "172.18.0.200",
-			Start: 2048, End: 2559, NodeName: "n2", NodeSID: "fd5e:6e61:74::2", NodeAddress: "fc00::2"},
+			Start: 2048, End: 2559, NodeName: "n2", NodeAddress: "fc00::2"},
 	}
 	eg := egress("web", "172.18.0.200", "fc00:f853:ccd:e793::200")
 	eg.Spec.GatewayNodeSelector = map[string]string{"gw": "true"}

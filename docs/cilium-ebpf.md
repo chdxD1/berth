@@ -102,7 +102,7 @@ pod ──bpf_lxc (policy, Cilium CT, FIB)──redirect_neigh──▶ eth0 tcx
                                      2. cil_to_netdev: the source is not a local endpoint → no masquerade ─▶ wire
 ```
 
-Replies take Berth's usual path (gateway steering, IPv6 tunnel, `End.DT46` into `berth-vrf`,
+Replies take Berth's usual path (gateway steering, the VXLAN tunnel of [transport.md](transport.md),
 conntrack reverse NAT, then Cilium delivers to the pod through `cilium_host`). Cilium's egress
 policy is enforced in `bpf_lxc` before the packet reaches the uplink [observed: a
 CiliumNetworkPolicy `egressDeny` to the world address dropped the selected pod's SYN in
@@ -243,8 +243,11 @@ Tested with Grafana Beyla 3.42.0 (the OpenTelemetry eBPF instrumentation, progra
   `TCP OUT 10.244.2.42:43882 -> 172.18.255.245:9000 ... NatPort=0` entry, and `cilium-dbg monitor`
   shows the de-NATed reply as `state reply` to the endpoint. Cilium's BPF NAT never sees the flow;
   netfilter conntrack has the mapping to the egress IP.
-- `cilium-dbg status`: `Routing: Network: Tunnel [vxlan] Host: BPF`, `Masquerading: BPF [eth0,
-  berth-vrf]`. `berth-div` has no address and is not picked up by Cilium's device detection.
+- `cilium-dbg status`: `Routing: Network: Tunnel [vxlan] Host: BPF`, `Masquerading: BPF [eth0]` on
+  a worker and `[eth0, berth-eip]` on the gateway node (the dummy device the egress IP is routed
+  to). `berth-div` (no address) and `berth-tnl` (the VXLAN device of the return path, whose only
+  address is link-local with host scope) are not picked up by Cilium's device detection, and
+  Cilium attaches no program to them (`bpftool net show`).
 - The program overwrites `skb->mark` (Cilium leaves identity and magic bits there) with the divert
   mark `0x5be40000` (clear of Cilium's `0x0f00` magic, Berth's steering mask `0xff` and kube-proxy's
   `0x4000/0x8000`) and replaces it with the `--snat-mark` value on the second pass. The second pass
@@ -298,6 +301,13 @@ restart group).
 
 The XFAILs are the documented "chain off + Drop" leaks (no CNI chain: a pod can send before the
 agent knows its address), as on every CNI. The restart group has no kube-proxy scenario here.
+
+These runs used the previous return path (IPv6-in-IPv6 to an SRv6 SID). With the VXLAN tunnel
+([transport.md](transport.md), kernel 6.18, 16 CPUs): veth, from scratch, `ONLY="matrix negative
+icmperr bulk dest restart"`: matrix 24/0, negative 7/0, icmperr 6/0, bulk 6/0, dest 93/0, restart
+126/0, divert 9/0, final 2/0, **273/0** (1203 s); netkit, `ONLY="matrix negative icmperr bulk"`:
+**54/0** (368 s). `leak` was not rerun. See
+[compatibility.md](compatibility.md#vxlan-return-tunnel).
 
 The failures:
 
@@ -424,7 +434,8 @@ there today.
 Tested: fresh cluster with `CILIUM_MODE=kpr CILIUM_EXTRA="--set bpf.datapathMode=netkit"` (Cilium
 1.20.4, tunnel/vxlan, KPR, BPF masquerade, eBPF host routing). [observed] `cilium-dbg status`:
 `Routing: Network: Tunnel [vxlan] Host: BPF`, `Device Mode: netkit`, `Masquerading: BPF [eth0,
-berth-vrf]`; the host-side `lxc*` devices are netkit in L3 mode (MAC `00:00:00:00:00:00`, NOARP).
+berth-vrf]` (the VRF of the return path at that time; `[eth0]` with the VXLAN tunnel); the
+host-side `lxc*` devices are netkit in L3 mode (MAC `00:00:00:00:00:00`, NOARP).
 
 Answers, with evidence:
 
@@ -604,7 +615,7 @@ possible without a CRC32c rewrite** (see above) — a regression versus Berth on
 Cilium tracks fragment ids for egress (`enable_ipv4_fragments`, `lib/ipfrag.h`); inbound non-first
 fragments stay unsteerable (as in Berth). IPv6: egress gateway supports IPv6 in this version (docs
 line 13; CFP "Egress gateway support for IPv6 traffic" #36201), but the policy value has an IPv4
-`gateway_ip` only, i.e. an IPv4 underlay; Berth's IPv6 underlay would need the reserved fields.
+`gateway_ip` only, i.e. an IPv4 underlay; owning nodes with an IPv6 endpoint would need the reserved fields.
 
 **(f) Existing HA work.** Upstream egress gateway has no HA (issue #18230 open since 2021; users glue
 kube-vip or operators around it). Isovalent documents an enterprise "Egress Gateway High

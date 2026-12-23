@@ -13,7 +13,7 @@ import (
 // block) and beta (Hold, no blocks, more specific destinations); a second pod
 // selected by gamma (Allow, no blocks).
 func stateUnavailable() State {
-	s := State{NodeName: "w1", LocalSID: sidW1, Egresses: []EgressState{
+	s := State{NodeName: "w1", Egresses: []EgressState{
 		{Name: "alpha", Families: []FamilyState{
 			{Family: 4, EgressIP: eip4, LocalPodIPs: []netip.Addr{a("10.244.1.2")}, OnUnavailable: UnavailableDrop,
 				ActiveBlocks: []PortRange{{1024, 1087}}, ExcludedCIDRs: excl4, Destinations: all4, BypassCIDRs: byp4},

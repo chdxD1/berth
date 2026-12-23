@@ -54,13 +54,10 @@ type PortBlockSpec struct {
 	// NodeName is the node owning the block.
 	// +kubebuilder:validation:MinLength=1
 	NodeName string `json:"nodeName"`
-	// NodeSID is the SRv6 SID of the owning node (IPv6 address).
+	// NodeAddress is the InternalIP of the owning node that return traffic for
+	// the block is tunnelled to (IPv4 or IPv6).
 	// +kubebuilder:validation:MaxLength=45
-	// +kubebuilder:validation:XValidation:rule="isIP(self) && ip(self).family() == 6",message="must be an IPv6 address"
-	NodeSID string `json:"nodeSID"`
-	// NodeAddress is the node's IPv6 InternalIP.
-	// +kubebuilder:validation:MaxLength=45
-	// +kubebuilder:validation:XValidation:rule="isIP(self) && ip(self).family() == 6",message="must be an IPv6 address"
+	// +kubebuilder:validation:XValidation:rule="isIP(self)",message="must be an IP address"
 	NodeAddress string `json:"nodeAddress"`
 }
 

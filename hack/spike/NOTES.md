@@ -1,4 +1,13 @@
-# SRv6 egress-NAT data-path spike: notes
+# Egress-NAT data-path spike: notes
+
+> **The return path described in the first part is no longer what the agent programs.** The spike
+> (`spike.sh`, kept as it was) forwarded return traffic IPv6-in-IPv6 to an SRv6 SID and
+> decapsulated it with `End.DT46` into a VRF. The agent now uses a VXLAN tunnel between node
+> addresses instead: see [Addendum: VXLAN return tunnel](#addendum-vxlan-return-tunnel) and
+> [docs/transport.md](../../docs/transport.md). Everything else here (NAT rules, port blocks, ICMP
+> ids, attracting the egress IP, steering marks, ICMP errors, the netlink and nftables addenda) still
+> applies; where the text below says SID, `sid_rx`, `berth-vrf`, `ip6tnl` or `seg6`, it describes
+> the spike.
 
 Environment: Ubuntu 26.04 host, kernel 7.0.0-30-generic, kind v0.30.0 (node image Debian 12,
 k8s v1.34.0, nft 1.0.6, iptables 1.8.9 nf_tables backend), kindnet + kube-proxy (iptables mode),
@@ -480,3 +489,36 @@ difference, (3) `nft -s list table inet berth` of both tables is identical (norm
 unchanged, each result equal to a fresh load, a second apply sends nothing, drift repaired,
 restart adoption sends nothing, cleanup leaves nothing); `TestHoldNetnsIntegration` keeps
 passing (held packets survive the in-place update).
+
+## Addendum: VXLAN return tunnel
+The return hop (gateway to owning node) is VXLAN in collect_md mode on UDP 4797 between node
+InternalIPs, IPv4 or IPv6. Why, the alternatives (IP-in-IP, GRE, FoU, Geneve, VXLAN-GPE) and the
+kernel details are in [docs/transport.md](../../docs/transport.md); `vxlan.sh` here is the recipe by
+hand in network namespaces (no root, no cluster: `hack/spike/vxlan.sh`, 20 checks over both underlay
+families; `NOTHROW=1` is the negative control for the throw route). What changed against the notes
+above, all verified on kernel 6.18 with that script, the root tests of `internal/dataplane` and
+the kind suite:
+
+- **Source node**: no SID, no `seg6local` route, no VRF, no `net.vrf.strict_mode`, no `seg6_enabled`,
+  no rule at priority 900. Instead the device `berth-tnl` (`vxlan external dstport 4797 nolearning`,
+  `addrgenmode none`, a MAC address derived from the node's name, `169.254.255.83/32` scope host,
+  `rp_filter=2` on the device). Decapsulated packets enter `PREROUTING` with `iif berth-tnl`;
+  conntrack reverses the NAT as before; the main table routes them to the pod. Gotcha 11 (IPv4
+  reverse-path check on a device without an address) applies to the tunnel device exactly as it did
+  to the VRF, hence the address.
+- **Gateway**: the same `berth-tnl` instead of the `ip6tnl` device; per node a throw route for the
+  node's address and two default routes (`encap ip` / `encap ip6` with `id 83`, via an on-link next
+  hop that a permanent neighbour entry maps to the node's MAC address) in the node's table. Fwmark
+  rules, steering maps and `notrack` are unchanged. What made `ip6tnl` the choice over `seg6` (the
+  inner packet is forwarded untracked, the outer one is sent as a locally generated packet, the
+  forwarding path produces the ICMP errors for path-MTU discovery) holds for VXLAN too: the world
+  learned PMTU 1450 over an IPv4 and 1430 over an IPv6 underlay.
+- **The mark survives into the tunnel's own route lookup** (unknown 4 noted it for `seg6`; `ip6tnl`
+  used its own fwmark 0): VXLAN looks up the remote node with `skb->mark`, hence the throw route.
+- **Counter**: `tunnel_rx` (packets with `iifname "berth-tnl"`) replaces `sid_rx`; the chain is
+  `tunnel_watch`, which also drops packets from the tunnel that are not addressed to an egress IP.
+- **netlink**: `LWTUNNEL_ENCAP_IP` has no type in `vishvananda/netlink` (attributes ID, DST, TTL are
+  encoded by the agent, like the `ip6` encap before, which now also sends ID and FLAGS = csum); the
+  VXLAN device is the library's (`FlowBased`, `Port`); permanent neighbour entries carry
+  `NDA_PROTOCOL` 83 and are hand-rolled like the proxy entries; an IPv6 throw route is dumped with
+  the loopback device as output device.

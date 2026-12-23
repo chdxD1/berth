@@ -84,23 +84,18 @@ spec:
                 - IPv6
                 type: string
               nodeAddress:
-                description: NodeAddress is the node's IPv6 InternalIP.
+                description: |-
+                  NodeAddress is the InternalIP of the owning node that return traffic for
+                  the block is tunnelled to (IPv4 or IPv6).
                 maxLength: 45
                 type: string
                 x-kubernetes-validations:
-                - message: must be an IPv6 address
-                  rule: isIP(self) && ip(self).family() == 6
+                - message: must be an IP address
+                  rule: isIP(self)
               nodeName:
                 description: NodeName is the node owning the block.
                 minLength: 1
                 type: string
-              nodeSID:
-                description: NodeSID is the SRv6 SID of the owning node (IPv6 address).
-                maxLength: 45
-                type: string
-                x-kubernetes-validations:
-                - message: must be an IPv6 address
-                  rule: isIP(self) && ip(self).family() == 6
               start:
                 description: Start is the first port (inclusive).
                 format: int32
@@ -114,7 +109,6 @@ spec:
             - family
             - nodeAddress
             - nodeName
-            - nodeSID
             - start
             type: object
             x-kubernetes-validations:

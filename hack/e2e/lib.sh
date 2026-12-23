@@ -176,7 +176,7 @@ has_blocks() { [ "$(block_count "$1" IPv4)" -ge 1 ] && [ "$(block_count "$1" IPv
 total_blocks() { kc get portblocks -o json | jq '.items|length'; }
 in_blocks() { local p=$1 b; for b in $2; do (( p >= ${b%-*} && p <= ${b#*-} )) && return 0; done; return 1; }
 gateway_node() { kc get egressnat "$EGRESS" -o jsonpath='{.status.gatewayNode}'; }   # EGRESS=<name> overrides
-sid_rx() { nx "$1" nft list counter inet berth sid_rx 2>/dev/null | awk '/packets/{print $2}' | head -1 | grep . || echo 0; }
+tunnel_rx() { nx "$1" nft list counter inet berth tunnel_rx 2>/dev/null | awk '/packets/{print $2}' | head -1 | grep . || echo 0; }
 
 # no two blocks of the same egress/family overlap (across all nodes)
 no_overlaps() {
