@@ -4,7 +4,6 @@
 package agent
 
 import (
-	"net/netip"
 	"reflect"
 	"testing"
 	"time"
@@ -95,26 +94,5 @@ func TestDecide(t *testing.T) {
 				t.Fatalf("got %+v want %+v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestSIDFor(t *testing.T) {
-	p := netip.MustParsePrefix("fd5e:6e61:74::/64")
-	got, ok := SIDFor(p, netip.MustParseAddr("fc00:f853:ccd:e793:0:242:ac12:3"))
-	if !ok || got != netip.MustParseAddr("fd5e:6e61:74::242:ac12:3") {
-		t.Fatalf("got %v %v", got, ok)
-	}
-	if _, ok := SIDFor(p, netip.MustParseAddr("10.0.0.1")); ok {
-		t.Fatal("v4 must fail")
-	}
-	if _, ok := SIDFor(netip.MustParsePrefix("10.0.0.0/8"), netip.MustParseAddr("fc00::1")); ok {
-		t.Fatal("v4 prefix must fail")
-	}
-	if _, ok := SIDFor(netip.MustParsePrefix("fd00::/96"), netip.MustParseAddr("fc00::1")); ok {
-		t.Fatal("prefix longer than /64 must fail")
-	}
-	got, _ = SIDFor(netip.MustParsePrefix("fd5e:6e61::/32"), netip.MustParseAddr("fc00::1:2"))
-	if got != netip.MustParseAddr("fd5e:6e61::1:2") {
-		t.Fatal(got)
 	}
 }

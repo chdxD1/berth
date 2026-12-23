@@ -1,0 +1,26 @@
+link berth-tnl vxlan port=4797 mac=3e:07:b5:49:f9:e6 mtu=1450 addr=169.254.255.83/32
+link berth-eip dummy port=0 mac= mtu=0 addr=
+sysctl net/ipv4/conf/all/send_redirects=0
+sysctl net/ipv4/conf/berth-tnl/rp_filter=2
+sysctl net/ipv4/conf/eth0/send_redirects=0
+sysctl net/ipv4/neigh/eth0/proxy_delay=0
+sysctl net/ipv6/conf/eth0/proxy_ndp=1
+sysctl net/ipv6/neigh/eth0/proxy_delay=0
+neigh 169.254.0.149 lladdr 86:07:b5:6d:7b:05 dev berth-tnl
+neigh fe80::95 lladdr 86:07:b5:6d:7b:05 dev berth-tnl
+neigh 169.254.0.212 lladdr 86:07:b5:6d:75:ec dev berth-tnl
+neigh fe80::d4 lladdr 86:07:b5:6d:75:ec dev berth-tnl
+route -4 172.18.200.1/32 dev berth-eip table 254
+route -6 fc00:f853:ccd:e793::c8:1/128 dev berth-eip table 254
+route -4 throw 172.18.0.2/32 table 21397
+route -4 0.0.0.0/0 encap ip id 83 dst 172.18.0.2 ttl 64 via 169.254.0.149 dev berth-tnl onlink table 21397
+route -6 ::/0 encap ip id 83 dst 172.18.0.2 ttl 64 via fe80::95 dev berth-tnl table 21397
+route -4 throw 172.18.0.3/32 table 21460
+route -4 0.0.0.0/0 encap ip id 83 dst 172.18.0.3 ttl 64 via 169.254.0.212 dev berth-tnl onlink table 21460
+route -6 ::/0 encap ip id 83 dst 172.18.0.3 ttl 64 via fe80::d4 dev berth-tnl table 21460
+rule -4 pref 100 fwmark 0x95/0xff lookup 21397
+rule -6 pref 100 fwmark 0x95/0xff lookup 21397
+rule -4 pref 100 fwmark 0xd4/0xff lookup 21460
+rule -6 pref 100 fwmark 0xd4/0xff lookup 21460
+proxy 172.18.200.1 dev eth0
+proxy fc00:f853:ccd:e793::c8:1 dev eth0

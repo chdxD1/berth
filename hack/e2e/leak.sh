@@ -280,7 +280,9 @@ agent_chain() {
   [ "${CALICO_MODE:-}" = bpf ] && [ "${CALICO_SNAT_MARK:-1}" = 1 ] && extra='["--snat-mark=0x03000000"]'
   # BPF_DIVERT=1: tcx divert for eBPF datapaths that bypass netfilter (docs/cilium-ebpf.md)
   [ "${BPF_DIVERT:-0}" = 1 ] && extra=$(jq -c '. + ["--bpf-divert=on"]' <<<"$extra")
-  args=$(kc -n "$SYS_NS" get ds berth-agent -o json | jq -c --arg m "--cni-chain=$1" --argjson x "$extra" '[.spec.template.spec.containers[0].args[] | select((startswith("--cni-chain=") or startswith("--snat-mark=") or startswith("--bpf-divert"))|not)] + [$m] + $x')
+  # TUNNEL_FAMILY=ipv4|ipv6: underlay of the VXLAN return tunnel (default: the nodes' first InternalIP)
+  [ -n "${TUNNEL_FAMILY:-}" ] && extra=$(jq -c --arg f "--tunnel-family=$TUNNEL_FAMILY" '. + [$f]' <<<"$extra")
+  args=$(kc -n "$SYS_NS" get ds berth-agent -o json | jq -c --arg m "--cni-chain=$1" --argjson x "$extra" '[.spec.template.spec.containers[0].args[] | select((startswith("--cni-chain=") or startswith("--snat-mark=") or startswith("--bpf-divert") or startswith("--tunnel-family="))|not)] + [$m] + $x')
   kc -n "$SYS_NS" patch ds berth-agent --type=json -p "[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":$args}]" >/dev/null
   kc -n "$SYS_NS" rollout status ds/berth-agent --timeout=180s >/dev/null
 }
@@ -511,7 +513,7 @@ leak_agent_restart() {
   local loaded; loaded=$(kc -n "$SYS_NS" logs "$(agent_pod "$L")" 2>/dev/null | grep -o '"msg":"loaded CNI registrations","count":[0-9]*' | grep -o '[0-9]*$' | head -1)
   check $g "agent restart: registrations survive" "$(echo "$regs0" | wc -w) active registrations before, $missing missing after; new agent loaded ${loaded:-0} files (tombstones of deleted pods included)" test "$missing" = 0 -a "${loaded:-0}" -ge "$(echo "$regs0" | wc -w)"
   local kip; kip=$(pod_ip "$keep" 4)
-  check $g "agent restart: running pod's address still in the dataplane" "$kip in table inet berth on $L" bash -c "sudo docker exec $L nft list table inet berth | grep -qwF '$kip'"
+  check $g "agent restart: running pod's address still in the dataplane" "$kip in table inet berth on $L" bash -c "$SUDO docker exec $L nft list table inet berth | grep -qwF '$kip'"
   local tot ok lk fl ll srcs rest
   read -r tot ok lk fl ll srcs rest < <(leak_analyze "$name")
   check $g "agent restart: no leak from pods started during the restart" "world: $tot packets, $ok from the EIP, $lk leaked ($srcs)" test "$lk" = 0 -a "$ok" -gt 0

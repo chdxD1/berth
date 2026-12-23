@@ -826,11 +826,16 @@ func xMarkSet(and, or uint32) []nftExpr {
 	}
 }
 
-// xIifnameNot is `iifname != "NAME"` (the name padded to IFNAMSIZ).
-func xIifnameNot(name string) []nftExpr {
+// xIifname is `iifname "NAME"`, or `iifname != "NAME"` with invert (the name
+// padded to IFNAMSIZ).
+func xIifname(name string, invert bool) []nftExpr {
 	b := make([]byte, 16)
 	copy(b, name)
-	return []nftExpr{xMeta(nftMetaIifname), xCmp(nftCmpNeq, b)}
+	op := uint32(nftCmpEq)
+	if invert {
+		op = nftCmpNeq
+	}
+	return []nftExpr{xMeta(nftMetaIifname), xCmp(op, b)}
 }
 
 // xFibDaddrLocal is `fib daddr type local`.

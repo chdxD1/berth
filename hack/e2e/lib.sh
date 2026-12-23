@@ -22,12 +22,15 @@ BULK_BYTES=500000
 log()  { printf '\033[1;34m==> %s\033[0m\n' "$*" >&2; }
 warn() { printf '\033[1;33m!!  %s\033[0m\n' "$*" >&2; }
 die()  { printf '\033[1;31mFATAL: %s\033[0m\n' "$*" >&2; exit 1; }
-d()    { sudo docker "$@"; }
-kindc() { sudo env "PATH=$PATH" kind "$@"; }
+# SUDO= (empty) runs docker and kind without sudo, for a user in the docker
+# group; the announce mode Service groups still need root on the host.
+SUDO=${SUDO-sudo}
+d()    { $SUDO docker "$@"; }
+kindc() { $SUDO env "PATH=$PATH" kind "$@"; }
 kc()   { kubectl --kubeconfig "$KCFG" "$@"; }
 kcn()  { kubectl --kubeconfig "$KCFG" -n "$NS" "$@"; }
-nx()   { local n=$1; shift; sudo docker exec "$n" "$@"; }        # exec in a kind node / world
-nsh()  { local n=$1; shift; sudo docker exec "$n" sh -c "$*"; }  # shell in a kind node / world
+nx()   { local n=$1; shift; $SUDO docker exec "$n" "$@"; }        # exec in a kind node / world
+nsh()  { local n=$1; shift; $SUDO docker exec "$n" sh -c "$*"; }  # shell in a kind node / world
 canon() { python3 -c 'import ipaddress,sys; print(ipaddress.ip_address(sys.argv[1].strip("[]")))' "$1" 2>/dev/null || echo "$1"; }
 now()  { date +%s; }
 
@@ -176,7 +179,7 @@ has_blocks() { [ "$(block_count "$1" IPv4)" -ge 1 ] && [ "$(block_count "$1" IPv
 total_blocks() { kc get portblocks -o json | jq '.items|length'; }
 in_blocks() { local p=$1 b; for b in $2; do (( p >= ${b%-*} && p <= ${b#*-} )) && return 0; done; return 1; }
 gateway_node() { kc get egressnat "$EGRESS" -o jsonpath='{.status.gatewayNode}'; }   # EGRESS=<name> overrides
-sid_rx() { nx "$1" nft list counter inet berth sid_rx 2>/dev/null | awk '/packets/{print $2}' | head -1 | grep . || echo 0; }
+tunnel_rx() { nx "$1" nft list counter inet berth tunnel_rx 2>/dev/null | awk '/packets/{print $2}' | head -1 | grep . || echo 0; }
 
 # no two blocks of the same egress/family overlap (across all nodes)
 no_overlaps() {

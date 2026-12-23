@@ -50,7 +50,6 @@ spec:
           args:
             - agent
             - --dataplane=linux
-            - --sid-prefix=fd5e:6e61:74::/64
             - --sync-period=10s
             - --health-probe-bind-address=127.0.0.1:9810
             # Prometheus has to reach the metrics from outside the node: plain

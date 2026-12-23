@@ -162,9 +162,10 @@ Forwarding a packet whose destination is local works once the route lookup retur
 egress IP local and not local, and shows the negative control: with the local rule in front, `ip route get
 ... mark` resolves to `local`). Alternatives considered and rejected:
 
-- nft `fwd` in the netdev ingress hook: it pushes the Ethernet header back before transmitting, which an
-  L3 tunnel device (ip6tnl) cannot take; a tunnel metadata object plus `fwd` would need an L2 tunnel
-  (GRE-TAP), i.e. not the SRv6 End.DT46 encapsulation;
+- nft `fwd` in the netdev ingress hook, with a tunnel metadata object per owning node: it pushes the
+  received Ethernet header back before transmitting, so the inner frame would carry the wrong
+  addresses for the owning node's VXLAN device (rejected when the tunnel was a layer-3 device, which
+  cannot take the header at all; not tried again with VXLAN);
 - tc flower + `tunnel_key` + `mirred`: possible for ports, but ICMP echo ids and the ports quoted in ICMP
   errors need u32 offsets or BPF, and it duplicates the block table into a second classifier;
 - moving the local rule to another priority (what Cilium does): works too, but changes the system-wide

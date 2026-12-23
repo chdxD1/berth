@@ -37,11 +37,6 @@ const (
 
 	// LinkPrefix prefixes every network device the agent creates.
 	LinkPrefix = "berth-"
-	// VRFDev is the VRF used by End.DT46 decapsulation on source nodes.
-	VRFDev = "berth-vrf"
-	// VRFTable is the routing table bound to VRFDev. net.vrf.strict_mode=1 is
-	// required, so no other VRF on the node may use this table.
-	VRFTable = 4600
 	// EIPDev is the dummy device the gateway routes egress IPs to (needed for
 	// proxy ARP; also sinks unsteered packets).
 	EIPDev = "berth-eip"
@@ -49,17 +44,26 @@ const (
 	// without addresses whose ingress the BPF program redirects selected
 	// pods' packets to, so that they traverse netfilter (docs/cilium-ebpf.md).
 	DivertDev = "berth-div"
-	// TunnelDev is the collect_md ip6tnl device the gateway encapsulates with.
+	// TunnelDev is the VXLAN device (collect_md, "external") return traffic
+	// travels through: the gateway encapsulates with it (the destination comes
+	// from the route), the owning node decapsulates with it. One device does
+	// both, because a collect_md VXLAN device owns its UDP port.
 	TunnelDev = "berth-tnl"
-	// TunnelHopLimit is the outer hop limit (a collect_md key with ttl 0 would
-	// produce hop limit 0).
-	TunnelHopLimit = 64
-	// TunnelOverhead is the IPv6 outer header (no SRH, no encap-limit option).
-	TunnelOverhead = 40
-
-	// VRFRulePref is the priority of "iif berth-vrf lookup main" on source
-	// nodes; it must sort before the l3mdev rule (1000).
-	VRFRulePref = 900
+	// TunnelVNI is the VNI on the wire. The device accepts every VNI; the
+	// dedicated UDP port (Options.TunnelPort) is what separates it from the
+	// CNI's VXLAN.
+	TunnelVNI = 83
+	// TunnelTTL is the outer TTL / hop limit.
+	TunnelTTL = 64
+	// TunnelOverhead4 / TunnelOverhead6 are the bytes VXLAN adds over an IPv4
+	// / IPv6 underlay: outer IP header, UDP, VXLAN, inner Ethernet.
+	TunnelOverhead4 = 20 + 8 + 8 + 14
+	TunnelOverhead6 = 40 + 8 + 8 + 14
+	// TunnelAddr is the IPv4 address of TunnelDev (scope host, never on the
+	// wire): the kernel's reverse-path check rejects every packet received on
+	// a device without an IPv4 address unless rp_filter is 0 for the device
+	// and for "all"; with an address, loose mode on the device is enough.
+	TunnelAddr = "169.254.255.83/32"
 	// GatewayRulePref is the priority of the gateway's fwmark rules.
 	GatewayRulePref = 100
 	// ServiceRulePref is the priority of the fwmark rules on a node that
@@ -88,12 +92,20 @@ const (
 // are queued to.
 const DefaultHoldQueue uint16 = 4600
 
+// DefaultTunnelPort is the default UDP port of the return tunnel. It differs
+// from the ports CNIs use for their own VXLAN / Geneve devices (4789, 8472,
+// 6081), which a second device could not share.
+const DefaultTunnelPort uint16 = 4797
+
 // Options tunes the Linux dataplane.
 type Options struct {
 	// MarkMask is the fwmark mask reserved for steering (contiguous, non-zero).
 	MarkMask uint32
 	// HoldQueue is the nfqueue number of the agent's hold listener.
 	HoldQueue uint16
+	// TunnelPort is the UDP port of the VXLAN return tunnel, the same on
+	// every node.
+	TunnelPort uint16
 	// SNATMark, if non-zero, is ORed into the fwmark of every packet that
 	// leaves with an egress IP as source (after the SNAT). Calico's eBPF
 	// dataplane needs its "pre-approved" mark 0x03000000 there, see
@@ -105,7 +117,9 @@ type Options struct {
 }
 
 // DefaultOptions returns the documented defaults.
-func DefaultOptions() Options { return Options{MarkMask: DefaultMarkMask, HoldQueue: DefaultHoldQueue} }
+func DefaultOptions() Options {
+	return Options{MarkMask: DefaultMarkMask, HoldQueue: DefaultHoldQueue, TunnelPort: DefaultTunnelPort}
+}
 
 func (o Options) validate() error {
 	m := o.MarkMask
@@ -122,8 +136,19 @@ func (o Options) validate() error {
 	if o.SNATMark&m != 0 {
 		return fmt.Errorf("SNAT mark %#x overlaps the steering mark mask %#x", o.SNATMark, m)
 	}
+	// every mark slot has an on-link next hop below TunnelAddr (tunnelNextHop)
+	if o.markCapacity() > maxMarkSlots {
+		return fmt.Errorf("mark mask %#x has more than 15 bits", m)
+	}
+	if o.TunnelPort == 0 {
+		return fmt.Errorf("tunnel port must be non-zero")
+	}
 	return nil
 }
+
+// maxMarkSlots bounds the mark slots: slot s uses the next hop 169.254.0.0+s,
+// which must stay below TunnelAddr.
+const maxMarkSlots = 1<<15 - 1
 
 func (o Options) markCapacity() int {
 	return int(o.MarkMask >> bits.TrailingZeros32(o.MarkMask))
@@ -147,8 +172,8 @@ type LinkFact struct {
 	MTU   int
 	MAC   string
 	Up    bool
-	Kind  string // linkinfo kind ("vrf", "dummy", "ip6tnl", "" for physical/veth...)
-	Table int    // VRF table (kind vrf)
+	Kind  string // linkinfo kind ("vxlan", "dummy", "" for physical/veth...)
+	Port  int    // UDP destination port (kind vxlan)
 	Addrs []netip.Prefix
 }
 
@@ -180,36 +205,64 @@ func (f Facts) uplinkFor(a netip.Addr) (LinkFact, bool) {
 // RemoteNode is a remote source node the gateway steers to.
 type RemoteNode struct {
 	Name     string
-	SID      netip.Addr
-	NodeAddr netip.Addr
-	Slot     int    // 1..capacity
-	Mark     uint32 // value inside Options.MarkMask
+	NodeAddr netip.Addr // tunnel endpoint (IPv4 or IPv6)
+	Slot     int        // 1..capacity
+	Mark     uint32     // value inside Options.MarkMask
 	Table    int
+}
+
+// TunnelMAC is the MAC address of TunnelDev on the node named node. VXLAN
+// carries Ethernet frames: the gateway addresses the inner frame to the
+// owning node's device, and both sides derive that address from the node's
+// name (locally administered, unicast), so nothing has to be learned or
+// published. The addresses must differ per node: a VXLAN device drops frames
+// that carry its own address as source.
+func TunnelMAC(node string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(node))
+	v := h.Sum64()
+	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", byte(v>>40)&0xfe|0x02, byte(v>>32), byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+}
+
+// tunnelNextHop is the on-link next hop of mark slot slot on TunnelDev. It
+// exists only as a neighbour entry that maps it to the remote node's
+// TunnelMAC; the address itself never appears in a packet.
+func tunnelNextHop(fam, slot int) netip.Addr {
+	if fam == 4 {
+		return netip.AddrFrom4([4]byte{169, 254, byte(slot >> 8), byte(slot)})
+	}
+	b := [16]byte{0: 0xfe, 1: 0x80}
+	b[14], b[15] = byte(slot>>8), byte(slot)
+	return netip.AddrFrom16(b)
 }
 
 // Link is a desired agent-owned device.
 type Link struct {
-	Name  string
-	Kind  string // vrf | dummy | ip6tnl
-	Table int    // vrf
-	MTU   int    // 0 = leave default
-	Addr  string // address to ensure on the device (vrf: 127.0.0.1/8)
+	Name string
+	Kind string // vxlan | dummy
+	Port int    // vxlan: UDP destination port
+	MAC  string // vxlan: device address
+	MTU  int    // 0 = leave default
+	Addr string // address to ensure on the device (vxlan: TunnelAddr)
 }
 
-// Route is a desired route (always created with proto RouteProto). Exactly
-// one of the next-hop forms is used: Dev only, Via only, Dev with a seg6local
-// End.DT46 encap (DT46VRFTable), or Dev with an ip6 lwtunnel encap (EncapDst).
+// Route is a desired route (always created with proto RouteProto). The next
+// hop is Dev only, or Via on Dev (on-link) with a tunnel encap (EncapDst);
+// a Throw route has none.
 type Route struct {
 	Family int
 	Table  int // 254 = main
 	Dst    netip.Prefix
 	Dev    string     // output device
-	Via    netip.Addr // gateway
-	// DT46VRFTable != 0: "encap seg6local action End.DT46 vrftable N"
-	DT46VRFTable int
-	// EncapDst valid: "encap ip6 dst EncapDst hoplimit EncapHopLimit"
-	EncapDst      netip.Addr
-	EncapHopLimit uint8
+	Via    netip.Addr // gateway, on-link on Dev
+	// Throw: "throw DST": the lookup continues with the next rule.
+	Throw bool
+	// EncapDst valid: "encap ip id EncapID dst EncapDst ttl EncapTTL" or, for
+	// an IPv6 EncapDst, "encap ip6 id EncapID dst EncapDst hoplimit EncapTTL
+	// csum" (an IPv6 VXLAN receiver drops UDP without a checksum)
+	EncapDst netip.Addr
+	EncapID  uint32
+	EncapTTL uint8
 }
 
 // Spec renders the next hop in iproute2 syntax (everything after the
@@ -217,16 +270,19 @@ type Route struct {
 func (r Route) Spec() []string {
 	var s []string
 	switch {
-	case r.DT46VRFTable != 0:
-		s = append(s, "encap", "seg6local", "action", "End.DT46", "vrftable", fmt.Sprint(r.DT46VRFTable))
-	case r.EncapDst.IsValid():
-		s = append(s, "encap", "ip6", "dst", r.EncapDst.String(), "hoplimit", fmt.Sprint(r.EncapHopLimit))
+	case r.EncapDst.Is4():
+		s = append(s, "encap", "ip", "id", fmt.Sprint(r.EncapID), "dst", r.EncapDst.String(), "ttl", fmt.Sprint(r.EncapTTL))
+	case r.EncapDst.Is6():
+		s = append(s, "encap", "ip6", "id", fmt.Sprint(r.EncapID), "dst", r.EncapDst.String(), "hoplimit", fmt.Sprint(r.EncapTTL), "csum")
 	}
 	if r.Via.IsValid() {
 		s = append(s, "via", r.Via.String())
 	}
 	if r.Dev != "" {
 		s = append(s, "dev", r.Dev)
+	}
+	if r.Via.Is4() && r.Dev != "" {
+		s = append(s, "onlink")
 	}
 	return s
 }
@@ -258,6 +314,16 @@ type Proxy struct {
 // Key identifies a proxy entry.
 func (p Proxy) Key() string { return p.Addr.String() + "%" + p.Dev }
 
+// Neigh is a desired permanent neighbour entry (protocol RouteProto).
+type Neigh struct {
+	Addr netip.Addr
+	MAC  string
+	Dev  string
+}
+
+// Key identifies a neighbour entry.
+func (n Neigh) Key() string { return n.Addr.String() + "%" + n.Dev }
+
 // Sysctl is a desired sysctl value; Path is relative to /proc/sys.
 type Sysctl struct{ Path, Value string }
 
@@ -274,6 +340,7 @@ type Desired struct {
 	Routes           []Route
 	Rules            []Rule
 	Proxies          []Proxy
+	Neighs           []Neigh
 	// Table is the agent's nftables table (nil = the table must not exist),
 	// programmed over netlink; NFT is the same table in nft syntax (logs,
 	// tests).
@@ -307,9 +374,6 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 			}
 		}
 	}
-	if d.Source && !s.LocalSID.Is6() {
-		return Desired{}, fmt.Errorf("source role needs an IPv6 LocalSID, got %v", s.LocalSID)
-	}
 	remotes, err := allocateRemotes(s, opt)
 	if err != nil {
 		return Desired{}, err
@@ -317,21 +381,14 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 	d.Remotes = remotes
 
 	sysctls := map[string]string{}
-	if d.Source {
-		d.Links = append(d.Links, Link{Name: VRFDev, Kind: "vrf", Table: VRFTable, Addr: "127.0.0.1/8"})
-		sysctls["net/vrf/strict_mode"] = "1"
-		sysctls["net/ipv6/conf/all/seg6_enabled"] = "1"
-		if facts.DefaultDev6 != "" {
-			sysctls["net/ipv6/conf/"+facts.DefaultDev6+"/seg6_enabled"] = "1"
-		}
-		// A VRF without an IPv4 address fails IPv4 rp_filter validation; with
-		// 127.0.0.1/8 and loose mode it passes without touching conf.all.
-		sysctls["net/ipv4/conf/"+VRFDev+"/rp_filter"] = "2"
-		d.Routes = append(d.Routes, Route{Family: 6, Table: 254, Dst: netip.PrefixFrom(s.LocalSID, 128),
-			DT46VRFTable: VRFTable, Dev: VRFDev})
-		for _, fam := range []int{4, 6} {
-			d.Rules = append(d.Rules, Rule{Family: fam, Pref: VRFRulePref, IIF: VRFDev, Table: 254})
-		}
+	if d.Source || len(remotes) > 0 {
+		// Decapsulated return traffic enters the stack on TunnelDev with the
+		// outside peer as source, which no route points back to through this
+		// device: loose reverse-path mode (strict mode would drop it), and an
+		// address, see TunnelAddr.
+		d.Links = append(d.Links, Link{Name: TunnelDev, Kind: "vxlan", Port: int(opt.TunnelPort), MAC: TunnelMAC(s.NodeName),
+			MTU: tunnelMTU(remotes, facts), Addr: TunnelAddr})
+		sysctls["net/ipv4/conf/"+TunnelDev+"/rp_filter"] = "2"
 	}
 	if opt.Divert {
 		// Diverted packets enter the stack on DivertDev with a pod's source
@@ -380,26 +437,20 @@ func Render(s State, opt Options, facts Facts) (Desired, error) {
 			if serviceSteer {
 				pref = ServiceRulePref
 			}
-			mtu := 0
-			if facts.DefaultDev6 != "" {
-				if l, ok := facts.link(facts.DefaultDev6); ok && l.MTU > TunnelOverhead {
-					mtu = l.MTU - TunnelOverhead
-				}
-			}
-			if mtu == 0 && len(remotes) > 0 {
-				if l, ok := facts.uplinkFor(remotes[0].NodeAddr); ok && l.MTU > TunnelOverhead {
-					mtu = l.MTU - TunnelOverhead
-				}
-			}
-			d.Links = append(d.Links, Link{Name: TunnelDev, Kind: "ip6tnl", MTU: mtu})
 			for _, r := range remotes {
-				d.Routes = append(d.Routes, Route{Family: 6, Table: 254, Dst: netip.PrefixFrom(r.SID, 128),
-					Via: r.NodeAddr})
-				enc := Route{EncapDst: r.SID, EncapHopLimit: TunnelHopLimit, Dev: TunnelDev}
-				v4, v6 := enc, enc
-				v4.Family, v4.Table, v4.Dst = 4, r.Table, netip.MustParsePrefix("0.0.0.0/0")
-				v6.Family, v6.Table, v6.Dst = 6, r.Table, netip.MustParsePrefix("::/0")
-				d.Routes = append(d.Routes, v4, v6)
+				// The tunnel looks up the route to the remote node with the
+				// packet's mark, i.e. in this table again: without the throw
+				// route it would find the default route below and drop the
+				// packet as a routing loop.
+				d.Routes = append(d.Routes, Route{Family: famOf(r.NodeAddr), Table: r.Table,
+					Dst: netip.PrefixFrom(r.NodeAddr, r.NodeAddr.BitLen()), Throw: true})
+				mac := TunnelMAC(r.Name)
+				for _, fam := range []int{4, 6} {
+					nh := tunnelNextHop(fam, r.Slot)
+					d.Neighs = append(d.Neighs, Neigh{Addr: nh, MAC: mac, Dev: TunnelDev})
+					d.Routes = append(d.Routes, Route{Family: fam, Table: r.Table, Dst: netip.PrefixFrom(unspecified(fam), 0),
+						Via: nh, Dev: TunnelDev, EncapDst: r.NodeAddr, EncapID: TunnelVNI, EncapTTL: TunnelTTL})
+				}
 				for _, fam := range []int{4, 6} {
 					d.Rules = append(d.Rules, Rule{Family: fam, Pref: pref, Mark: r.Mark, MarkMask: opt.MarkMask, Table: r.Table})
 				}
@@ -422,6 +473,42 @@ func famOf(a netip.Addr) int {
 	return 6
 }
 
+func unspecified(fam int) netip.Addr {
+	if fam == 4 {
+		return netip.IPv4Unspecified()
+	}
+	return netip.IPv6Unspecified()
+}
+
+// tunnelMTU is the MTU of TunnelDev on a node that encapsulates: the MTU of
+// the device towards the remote nodes minus the VXLAN overhead of the
+// underlay families in use (0: no remote node, keep the default). A packet
+// that does not fit is answered with "fragmentation needed" / "packet too
+// big" by the gateway's forwarding path.
+func tunnelMTU(remotes []RemoteNode, facts Facts) int {
+	mtu := 0
+	for _, r := range remotes {
+		l, ok := facts.uplinkFor(r.NodeAddr)
+		if !ok {
+			dev := facts.DefaultDev4
+			if r.NodeAddr.Is6() {
+				dev = facts.DefaultDev6
+			}
+			if l, ok = facts.link(dev); !ok {
+				continue
+			}
+		}
+		m := l.MTU - TunnelOverhead4
+		if r.NodeAddr.Is6() {
+			m = l.MTU - TunnelOverhead6
+		}
+		if m > 0 && (mtu == 0 || m < mtu) {
+			mtu = m
+		}
+	}
+	return mtu
+}
+
 // allocateRemotes assigns every remote node a mark slot. The slot is derived
 // from a hash of the node name with linear probing over nodes in name order,
 // so it is deterministic for a given set and stable for a node unless it
@@ -434,11 +521,11 @@ func allocateRemotes(s State, opt Options) ([]RemoteNode, error) {
 				continue
 			}
 			for _, rb := range f.RemoteBlocks {
-				if rb.NodeName == s.NodeName || !rb.NodeSID.Is6() || !rb.NodeAddr.Is6() {
+				if rb.NodeName == s.NodeName || !rb.NodeAddr.IsValid() {
 					continue
 				}
 				if _, ok := byName[rb.NodeName]; !ok {
-					byName[rb.NodeName] = RemoteNode{Name: rb.NodeName, SID: rb.NodeSID, NodeAddr: rb.NodeAddr}
+					byName[rb.NodeName] = RemoteNode{Name: rb.NodeName, NodeAddr: rb.NodeAddr.Unmap()}
 				}
 			}
 		}
@@ -860,17 +947,50 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 		}
 		body.f(1, "}")
 	}
-	body.f(1, "# packets for this node's SID (SRv6 return traffic from the gateway), for observability")
-	body.f(1, "counter sid_rx {")
+	body.f(1, "# return traffic decapsulated on this node (steered here by a gateway), for observability")
+	body.f(1, "counter tunnel_rx {")
 	body.f(1, "}")
-	tbl.Counters = append(tbl.Counters, "sid_rx")
-	var sidRules []nftRule
-	if s.LocalSID.Is6() {
-		sidRules = append(sidRules, nftRule{Text: fmt.Sprintf("ip6 daddr %s counter name \"sid_rx\"", s.LocalSID),
-			Exprs: slices.Concat(xNfproto(6), []nftExpr{xAddr(6, false), xCmp(nftCmpEq, addrBytes(s.LocalSID)), xObjref("sid_rx")})})
+	tbl.Counters = append(tbl.Counters, "tunnel_rx")
+	// Only packets to an egress IP are taken from the tunnel: what a gateway
+	// steers is addressed to one, and anything else would be a way around the
+	// node's other filters for whoever can reach the tunnel port.
+	tunnelRules := []nftRule{{Text: fmt.Sprintf("iifname \"%s\" counter name \"tunnel_rx\"", TunnelDev),
+		Exprs: append(xIifname(TunnelDev, false), xObjref("tunnel_rx"))}}
+	for _, fam := range []int{4, 6} {
+		var eips []netip.Addr
+		for _, e := range s.Egresses {
+			for _, f := range e.Families {
+				if f.Family == fam && !slices.Contains(eips, f.EgressIP) {
+					eips = append(eips, f.EgressIP)
+				}
+			}
+		}
+		slices.SortFunc(eips, netip.Addr.Compare)
+		ipKw, typ := "ip", uint32(nftTypeIPv4Addr)
+		if fam == 6 {
+			ipKw, typ = "ip6", nftTypeIPv6Addr
+		}
+		r := nftRule{Exprs: slices.Concat(xIifname(TunnelDev, false), xNfproto(fam))}
+		switch len(eips) {
+		case 0:
+			r.Text = fmt.Sprintf("iifname \"%s\" meta nfproto %s drop", TunnelDev, map[int]string{4: "ipv4", 6: "ipv6"}[fam])
+		case 1:
+			r.Text = fmt.Sprintf("iifname \"%s\" %s daddr != %s drop", TunnelDev, ipKw, eips[0])
+			r.Exprs = append(r.Exprs, xAddr(fam, false), xCmp(nftCmpNeq, addrBytes(eips[0])))
+		default:
+			keys := make([][]byte, len(eips))
+			strs := make([]string, len(eips))
+			for i, a := range eips {
+				keys[i], strs[i] = addrBytes(a), a.String()
+			}
+			r.Text = fmt.Sprintf("iifname \"%s\" %s daddr != { %s } drop", TunnelDev, ipKw, strings.Join(strs, ", "))
+			r.Exprs = append(r.Exprs, xAddr(fam, false), xLookupAnon(anonSet(typ, uint32(len(keys[0])), keys...), false, true))
+		}
+		r.Exprs = append(r.Exprs, xVerdict(nfDrop, ""))
+		tunnelRules = append(tunnelRules, r)
 	}
-	baseChain("sid_watch", &nftBase{Type: "filter", Hook: nfInetPrerouting, Prio: nftPrioRaw, Policy: nfAccept},
-		"type filter hook prerouting priority raw; policy accept;", sidRules)
+	baseChain("tunnel_watch", &nftBase{Type: "filter", Hook: nfInetPrerouting, Prio: nftPrioRaw, Policy: nfAccept},
+		"type filter hook prerouting priority raw; policy accept;", tunnelRules)
 	// announce mode Service: a packet to the egress IP that is forwarded
 	// although it is neither steered (untracked) nor a reply de-NATed to a
 	// pod is an unsolicited connection to a block of this node (received
@@ -927,7 +1047,7 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 				{Text: "accept", Exprs: []nftExpr{xVerdict(nfAccept, "")}},
 			}
 			tbl.Chains = append(tbl.Chains, c)
-			body.f(1, "# return traffic for node %s: mark slot %d -> table %d -> SID %s", r.Name, r.Slot, r.Table, r.SID)
+			body.f(1, "# return traffic for node %s: mark slot %d -> table %d -> VXLAN to %s", r.Name, r.Slot, r.Table, r.NodeAddr)
 			body.f(1, "chain %s {", c.Name)
 			for _, x := range c.Rules {
 				body.f(2, "%s", x.Text)
@@ -1114,12 +1234,12 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 			body.f(2, "%s", r.Text)
 		}
 		body.f(1, "}")
-		// packets decapsulated here (iif berth-vrf) were dispatched by the
+		// packets decapsulated here (iif berth-tnl) were dispatched by the
 		// node that received them; dispatching them again would count them
 		// twice and, with block tables briefly out of sync between nodes,
 		// could bounce them between nodes
-		rules = append(rules, nftRule{Text: fmt.Sprintf("%s daddr %s iifname != \"%s\" jump %s", ipKw, eip, VRFDev, pfx),
-			Exprs: slices.Concat(daddr, xIifnameNot(VRFDev), []nftExpr{xVerdict(nftJump, pfx)})})
+		rules = append(rules, nftRule{Text: fmt.Sprintf("%s daddr %s iifname != \"%s\" jump %s", ipKw, eip, TunnelDev, pfx),
+			Exprs: slices.Concat(daddr, xIifname(TunnelDev, true), []nftExpr{xVerdict(nftJump, pfx)})})
 	}
 	body.f(1, "# gateway: stateless steering before conntrack; blocks owned by this node")
 	body.f(1, "# are not listed and stay with local conntrack")

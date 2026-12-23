@@ -214,19 +214,18 @@ func TestApplyFreshGatewaySource(t *testing.T) {
 	}
 	got := strings.Join(fs.cmds, "\n")
 	for _, want := range []string{
-		"ip link add berth-vrf type vrf table 4600",
-		"ip link set berth-vrf up",
-		"ip addr replace 127.0.0.1/8 dev berth-vrf",
+		"ip link add berth-tnl address " + TunnelMAC("cp") + " type vxlan external dstport 4797 nolearning addrgenmode none",
+		"ip link set berth-tnl mtu 1430 up",
+		"ip addr replace 169.254.255.83/32 dev berth-tnl scope host",
 		"ip link add berth-eip type dummy",
-		"ip link add berth-tnl type ip6tnl mode any external",
-		"ip link set berth-tnl mtu 1460 up",
-		"sysctl net/vrf/strict_mode=1",
+		"sysctl net/ipv4/conf/berth-tnl/rp_filter=2",
 		"sysctl net/ipv6/conf/eth0/proxy_ndp=1",
-		"ip -6 route replace fd5e:6e61:74::242:ac12:4/128 encap seg6local action End.DT46 vrftable 4600 dev berth-vrf table 254 proto 83",
 		"ip -4 route replace 172.18.200.1/32 dev berth-eip table 254 proto 83",
-		"ip -4 route replace 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev berth-tnl table 21397 proto 83",
-		"ip -6 route replace fd5e:6e61:74::242:ac12:3/128 via fc00:f853:ccd:e793::3 table 254 proto 83",
-		"ip -4 rule add pref 900 iif berth-vrf lookup 254 protocol 83",
+		"ip -4 neigh replace 169.254.0.149 lladdr " + TunnelMAC("w1") + " dev berth-tnl nud permanent protocol 83",
+		"ip -6 neigh replace fe80::d4 lladdr " + TunnelMAC("w2") + " dev berth-tnl nud permanent protocol 83",
+		"ip -6 route replace throw fc00:f853:ccd:e793::2/128 table 21397 proto 83",
+		"ip -4 route replace 0.0.0.0/0 encap ip6 id 83 dst fc00:f853:ccd:e793::2 hoplimit 64 csum via 169.254.0.149 dev berth-tnl onlink table 21397 proto 83",
+		"ip -6 route replace ::/0 encap ip6 id 83 dst fc00:f853:ccd:e793::3 hoplimit 64 csum via fe80::d4 dev berth-tnl table 21460 proto 83",
 		"ip -6 rule add pref 100 fwmark 0xd4/0xff lookup 21460 protocol 83",
 		"ip -4 neigh add proxy 172.18.200.1 dev eth0 protocol 83",
 		"ip -6 neigh add proxy fc00:f853:ccd:e793::c8:1 dev eth0 protocol 83",
@@ -240,8 +239,9 @@ func TestApplyFreshGatewaySource(t *testing.T) {
 	}
 	// Links come before sysctls (per-device keys), which come before routes; nft after the ip objects.
 	idx := func(s string) int { return strings.Index(got, s) }
-	if !(idx("ip link add berth-vrf") < idx("sysctl net/ipv4/conf/berth-vrf/rp_filter=2") &&
-		idx("sysctl net/vrf/strict_mode=1") < idx("End.DT46") && idx("neigh add proxy") < idx("nft add table")) {
+	if !(idx("ip link add berth-tnl") < idx("sysctl net/ipv4/conf/berth-tnl/rp_filter=2") &&
+		idx("sysctl net/ipv4/conf/berth-tnl/rp_filter=2") < idx("neigh replace") && idx("neigh replace 169.254.0.149") < idx("via 169.254.0.149") &&
+		idx("neigh add proxy") < idx("nft add table")) {
 		t.Fatalf("order:\n%s", got)
 	}
 	// one transaction, and the table now is exactly the rendered one
@@ -261,7 +261,7 @@ func existingFor(fs *fakeSystem, d Desired) {
 		if mtu == 0 {
 			mtu = 1500
 		}
-		lf := LinkFact{Name: l.Name, Kind: l.Kind, Table: l.Table, MTU: mtu, Up: true}
+		lf := LinkFact{Name: l.Name, Kind: l.Kind, Port: l.Port, MAC: l.MAC, MTU: mtu, Up: true}
 		if l.Addr != "" {
 			lf.Addrs = []netip.Prefix{pfx(l.Addr)}
 		}
@@ -283,6 +283,11 @@ func existingFor(fs *fakeSystem, d Desired) {
 		for _, p := range d.Proxies {
 			if famOf(p.Addr) == fam {
 				c.Proxies = append(c.Proxies, p)
+			}
+		}
+		for _, n := range d.Neighs {
+			if famOf(n.Addr) == fam {
+				c.Neighs = append(c.Neighs, n)
 			}
 		}
 		fs.owned[fam] = c
@@ -317,7 +322,7 @@ func TestApplyIsIdempotentAndKeepsTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range fs.cmds {
-		if !strings.HasPrefix(c, "ip -4 route replace") && !strings.HasPrefix(c, "ip -6 route replace") {
+		if !strings.Contains(c, " route replace ") {
 			t.Errorf("unexpected command on converged host: %s", c)
 		}
 	}
@@ -417,10 +422,11 @@ func TestApplyRemovesStaleGatewayState(t *testing.T) {
 		"ip -4 rule del pref 100 fwmark 0x95/0xff lookup 21397 protocol 83",
 		"ip -6 rule del pref 100 fwmark 0xd4/0xff lookup 21460 protocol 83",
 		"ip -4 route del 0.0.0.0/0 table 21397 proto 83",
-		"ip -6 route del fd5e:6e61:74::242:ac12:2/128 table 254 proto 83",
+		"ip -6 route del fc00:f853:ccd:e793::2/128 table 21397 proto 83",
 		"ip -4 route del 172.18.200.1/32 table 254 proto 83",
+		"ip -4 neigh del 169.254.0.149 dev berth-tnl",
+		"ip -6 neigh del fe80::d4 dev berth-tnl",
 		"ip link del berth-eip",
-		"ip link del berth-tnl",
 		"nft flush chain inet berth steer",
 		"nft delete set inet berth s0_v4_l4",
 		"nft delete chain inet berth to_n149",
@@ -432,7 +438,8 @@ func TestApplyRemovesStaleGatewayState(t *testing.T) {
 	if fs.nft.hookChanges != 0 || strings.Contains(got, "nft delete chain inet berth steer") || strings.Contains(got, "nft delete table") {
 		t.Errorf("base chains / the table must stay:\n%s", got)
 	}
-	for _, keep := range []string{"del berth-vrf", "End.DT46 vrftable 4600 dev berth-vrf table 254 proto 83\nip -4 route del", "rule del pref 900"} {
+	// the tunnel device stays: the node still decapsulates for its own block
+	for _, keep := range []string{"del berth-tnl", "link add"} {
 		if strings.Contains(got, keep) {
 			t.Errorf("must keep source role, found %q", keep)
 		}
@@ -446,12 +453,11 @@ func TestApplyRemovesStaleGatewayState(t *testing.T) {
 func TestApplyEmptyDeletesTable(t *testing.T) {
 	l, fs, _ := newTestLinux()
 	existingFor(fs, render(t, stateSource()))
-	if err := l.Apply(context.Background(), State{NodeName: "w1", LocalSID: sidW1}); err != nil {
+	if err := l.Apply(context.Background(), State{NodeName: "w1"}); err != nil {
 		t.Fatal(err)
 	}
 	got := strings.Join(fs.cmds, "\n")
-	for _, want := range []string{"nft delete table inet berth", "ip link del berth-vrf", "ip -4 rule del pref 900 iif berth-vrf lookup 254 protocol 83",
-		"ip -6 route del fd5e:6e61:74::242:ac12:2/128 table 254 proto 83"} {
+	for _, want := range []string{"nft delete table inet berth", "ip link del berth-tnl"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
 		}
@@ -463,31 +469,73 @@ func TestApplyRecreatesWrongLink(t *testing.T) {
 	_, fs, _ := newTestLinux()
 	existingFor(fs, d)
 	links := slices.Clone(fs.links)
-	for i := range links {
-		if links[i].Name == VRFDev {
-			links[i].Table = 4700
+	want := "ip link del berth-tnl|ip link add berth-tnl address " + TunnelMAC("w1") + " type vxlan external dstport 4797 nolearning addrgenmode none|ip link set berth-tnl up|ip addr replace 169.254.255.83/32 dev berth-tnl scope host"
+	// another port (--tunnel-port changed), another address (the node's
+	// endpoint changed), another kind (an agent before VXLAN)
+	for name, edit := range map[string]func(*LinkFact){
+		"port": func(l *LinkFact) { l.Port = 4789 },
+		"mac":  func(l *LinkFact) { l.MAC = "02:00:00:00:00:01" },
+		"kind": func(l *LinkFact) { l.Kind = "ip6tnl" },
+	} {
+		links := slices.Clone(links)
+		for i := range links {
+			if links[i].Name == TunnelDev {
+				edit(&links[i])
+			}
+		}
+		p := MakePlan(d, links, Current{})
+		got := []string{}
+		for _, c := range p.Links {
+			got = append(got, c.String())
+		}
+		if strings.Join(got, "|") != want {
+			t.Errorf("%s: got %v", name, got)
 		}
 	}
-	p := MakePlan(d, links, Current{})
-	got := []string{}
-	for _, c := range p.Links {
-		got = append(got, c.String())
+	if p := MakePlan(d, links, Current{}); len(p.Links) != 0 {
+		t.Fatalf("unchanged device: %v", p.Links)
 	}
-	if strings.Join(got, "|") != "ip link del berth-vrf|ip link add berth-vrf type vrf table 4600|ip link set berth-vrf up|ip addr replace 127.0.0.1/8 dev berth-vrf" {
-		t.Fatalf("got %v", got)
+	// a recreated device has lost its neighbour entries: all are written
+	// again, although the dump taken before still lists them
+	g := render(t, stateGateway())
+	existingFor(fs, g)
+	cur := Current{Neighs: g.Neighs}
+	if p := MakePlan(g, fs.links, cur); slices.ContainsFunc(p.Adds, func(o Op) bool { return o.Kind == OpNeighReplace }) {
+		t.Fatalf("converged: %v", p.Adds)
+	}
+	for i := range fs.links {
+		if fs.links[i].Name == TunnelDev {
+			fs.links[i].Port = 4789
+		}
+	}
+	n := 0
+	for _, o := range MakePlan(g, fs.links, cur).Adds {
+		if o.Kind == OpNeighReplace {
+			n++
+		}
+	}
+	if n != len(g.Neighs) || n != 4 {
+		t.Fatalf("recreated device: %d of %d neighbour entries written", n, len(g.Neighs))
+	}
+	// and one whose address changed (the remote node's endpoint did) is replaced
+	cur.Neighs = slices.Clone(g.Neighs)
+	cur.Neighs[0].MAC = "02:00:00:00:00:09"
+	existingFor(fs, g)
+	if p := MakePlan(g, fs.links, cur); len(p.Adds) == 0 || p.Adds[0].Kind != OpNeighReplace || p.Adds[0].Neigh != g.Neighs[0] {
+		t.Fatalf("changed neighbour entry: %v", p.Adds)
 	}
 }
 
 func TestCleanup(t *testing.T) {
 	l, fs, _ := newTestLinux()
 	existingFor(fs, render(t, stateGatewaySource()))
-	fs.fail["ip -6 route del fd5e:6e61:74::242:ac12:4/128"] = errors.New("no such process")
+	fs.fail["ip -6 route del fc00:f853:ccd:e793::2/128"] = errors.New("no such process")
 	if err := l.Cleanup(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := strings.Join(fs.cmds, "\n")
-	for _, want := range []string{"nft delete table inet berth", "ip link del berth-vrf", "ip link del berth-eip", "ip link del berth-tnl",
-		"ip -4 neigh del proxy 172.18.200.1 dev eth0", "ip -6 rule del pref 100 fwmark 0x95/0xff lookup 21397 protocol 83", "ip -6 route del ::/0 table 21460 proto 83"} {
+	for _, want := range []string{"nft delete table inet berth", "ip link del berth-eip", "ip link del berth-tnl",
+		"ip -4 neigh del proxy 172.18.200.1 dev eth0", "ip -4 neigh del 169.254.0.212 dev berth-tnl", "ip -6 rule del pref 100 fwmark 0x95/0xff lookup 21397 protocol 83", "ip -6 route del ::/0 table 21460 proto 83"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)
 		}
@@ -500,7 +548,7 @@ func TestCleanup(t *testing.T) {
 // TestNetnsIntegration runs Apply / Cleanup against the real kernel. It must
 // run as root inside a throwaway network namespace:
 //
-//	sudo ip netns add srv6t && sudo BERTH_NETNS_TEST=1 ip netns exec srv6t ./dataplane.test -test.run NetnsIntegration -test.v
+//	sudo ip netns add bertht && sudo BERTH_NETNS_TEST=1 ip netns exec bertht ./dataplane.test -test.run NetnsIntegration -test.v
 //
 // Besides convergence and cleanup it checks that every object created over
 // netlink reads back (netlink decode) exactly as rendered, that iproute2
@@ -535,7 +583,7 @@ func TestNetnsIntegration(t *testing.T) {
 	handles := func() string {
 		var hs []string
 		for _, line := range strings.Split(sh("nft -a list table inet berth"), "\n") {
-			if strings.HasPrefix(line, "table ") || (strings.Contains(line, "chain ") && slices.ContainsFunc([]string{"sid_watch", "guard", "postrouting", "steer"}, func(c string) bool { return strings.Contains(line, "chain "+c+" ") })) {
+			if strings.HasPrefix(line, "table ") || (strings.Contains(line, "chain ") && slices.ContainsFunc([]string{"tunnel_watch", "guard", "postrouting", "steer"}, func(c string) bool { return strings.Contains(line, "chain "+c+" ") })) {
 				hs = append(hs, strings.TrimSpace(line))
 			}
 		}
@@ -592,8 +640,8 @@ func TestNetnsIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := range cur.Routes {
-			if cur.Routes[i].Via.IsValid() {
-				cur.Routes[i].Dev = "" // the kernel resolved the gateway's device
+			if cur.Routes[i].Throw {
+				cur.Routes[i].Dev = "" // the kernel dumps an IPv6 throw route with the loopback device
 			}
 		}
 		if got, want := sortedStrings(cur.Routes, routeString), sortedStrings(d.Routes, routeString); got != want {
@@ -605,9 +653,14 @@ func TestNetnsIntegration(t *testing.T) {
 		if got, want := sortedStrings(cur.Proxies, Proxy.Key), sortedStrings(d.Proxies, Proxy.Key); got != want {
 			t.Fatalf("apply %d: proxies read back differ:\n%s\n--- want\n%s", i, got, want)
 		}
+		neighString := func(n Neigh) string { return n.Key() + " " + n.MAC }
+		if got, want := sortedStrings(cur.Neighs, neighString), sortedStrings(d.Neighs, neighString); got != want {
+			t.Fatalf("apply %d: neighbour entries read back differ:\n%s\n--- want\n%s", i, got, want)
+		}
 		for _, want := range d.Links {
 			lf, ok := facts.link(want.Name)
-			if !ok || lf.Kind != want.Kind || lf.Table != want.Table || !lf.Up || (want.MTU > 0 && lf.MTU != want.MTU) {
+			if !ok || lf.Kind != want.Kind || lf.Port != want.Port || (want.MAC != "" && lf.MAC != want.MAC) || !lf.Up || (want.MTU > 0 && lf.MTU != want.MTU) ||
+				(want.Addr != "" && !slices.Contains(lf.Addrs, pfx(want.Addr))) {
 				t.Fatalf("apply %d: link %+v read back as %+v", i, want, lf)
 			}
 		}
@@ -626,17 +679,20 @@ func TestNetnsIntegration(t *testing.T) {
 		// drift (a stray element) must be repaired by the next in-place update
 		_ = l.NFT.Apply(ctx, []nftOp{{Kind: opAddElems, Name: "g0_v4_pods", Set: &nftSet{KeyType: nftTypeIPv4Addr, KeyLen: 4, Elems: []nftElem{{Key: addrBytes(a("10.244.9.9"))}}}}})
 	}
-	out := sh("ip -6 route show proto 83; ip route show table all proto 83; ip -6 route show table all proto 83; ip rule show; ip -6 rule show; ip neigh show proxy; ip -6 neigh show proxy; ip -d link show berth-tnl; ip -d link show berth-vrf; ip addr show berth-vrf; nft list table inet berth")
-	for _, want := range []string{"End.DT46 vrftable 4600 dev berth-vrf", "fwmark 0xd4/0xff lookup 21460 proto 83", "iif berth-vrf lookup main proto 83",
-		"172.18.200.1 dev eth0 proxy", "fc00:f853:ccd:e793::c8:1 dev eth0 proxy", "ip6tnl external any", "mtu 1460",
-		"encap ip6 id 0 src :: dst fd5e:6e61:74::242:ac12:3 hoplimit 64 tc 0 dev berth-tnl table 21460 scope link", "172.18.200.1 dev berth-eip scope link",
-		"fd5e:6e61:74::242:ac12:3 via fc00:f853:ccd:e793::3 dev eth0", "vrf table 4600", "inet 127.0.0.1/8 scope host berth-vrf", "to_n149"} {
+	out := sh("ip route show table all proto 83; ip -6 route show table all proto 83; ip rule show; ip -6 rule show; ip neigh show proxy; ip -6 neigh show proxy; ip neigh show dev berth-tnl; ip -6 neigh show dev berth-tnl; ip -d link show berth-tnl; ip addr show berth-tnl; nft list table inet berth")
+	for _, want := range []string{"fwmark 0xd4/0xff lookup 21460 proto 83", "172.18.200.1 dev eth0 proxy", "fc00:f853:ccd:e793::c8:1 dev eth0 proxy",
+		"link/ether " + TunnelMAC("cp"), "vxlan id 0 srcport 0 0 dstport 4797", " external ", "nolearning", "addrgenmode none", "mtu 1430",
+		"default  encap ip6 id 83 src :: dst fc00:f853:ccd:e793::3 hoplimit 64 tc 0 csum via 169.254.0.212 dev berth-tnl table 21460 onlink",
+		"default  encap ip6 id 83 src :: dst fc00:f853:ccd:e793::3 hoplimit 64 tc 0 csum via fe80::d4 dev berth-tnl table 21460",
+		"throw fc00:f853:ccd:e793::3 dev lo table 21460", "172.18.200.1 dev berth-eip scope link",
+		"169.254.0.212 lladdr " + TunnelMAC("w2") + " PERMANENT proto 83", "fe80::d4 lladdr " + TunnelMAC("w2") + " PERMANENT proto 83",
+		"inet 169.254.255.83/32 scope host berth-tnl", "to_n149"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "brd 127.255.255.255") {
-		t.Errorf("the VRF address must not get a broadcast address (iproute2 parity):\n%s", out)
+	if strings.Contains(out, "inet6 fe80") {
+		t.Errorf("the tunnel device must not get a link-local address:\n%s", out)
 	}
 	// An agent restart (new process, nothing remembered) adopts the identical
 	// table: no transaction at all. (The loop left a stray element behind;
@@ -673,7 +729,7 @@ func TestNetnsIntegration(t *testing.T) {
 }
 
 func routeString(r Route) string {
-	return fmt.Sprintf("%s %s", r.Key(), strings.Join(r.Spec(), " "))
+	return fmt.Sprintf("%s %s throw=%v", r.Key(), strings.Join(r.Spec(), " "), r.Throw)
 }
 
 func sortedStrings[T any](xs []T, f func(T) string) string {
@@ -721,7 +777,7 @@ func (r *recorder) Do(ctx context.Context, op Op) error {
 // being local.
 //
 //	go test -c -o /tmp/dataplane.test ./internal/dataplane
-//	sudo ip netns add srv6s && sudo BERTH_NETNS_TEST=1 ip netns exec srv6s /tmp/dataplane.test -test.run NetnsServiceMode -test.v
+//	sudo ip netns add berths && sudo BERTH_NETNS_TEST=1 ip netns exec berths /tmp/dataplane.test -test.run NetnsServiceMode -test.v
 func TestNetnsServiceMode(t *testing.T) {
 	if os.Getenv("BERTH_NETNS_TEST") != "1" || os.Geteuid() != 0 {
 		t.Skip("set BERTH_NETNS_TEST=1 and run as root in a scratch netns")

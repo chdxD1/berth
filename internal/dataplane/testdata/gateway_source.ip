@@ -1,26 +1,23 @@
-link berth-vrf vrf table=4600 mtu=0 addr=127.0.0.1/8
-link berth-eip dummy table=0 mtu=0 addr=
-link berth-tnl ip6tnl table=0 mtu=1460 addr=
+link berth-tnl vxlan port=4797 mac=3e:07:b5:49:f9:e6 mtu=1430 addr=169.254.255.83/32
+link berth-eip dummy port=0 mac= mtu=0 addr=
 sysctl net/ipv4/conf/all/send_redirects=0
-sysctl net/ipv4/conf/berth-vrf/rp_filter=2
+sysctl net/ipv4/conf/berth-tnl/rp_filter=2
 sysctl net/ipv4/conf/eth0/send_redirects=0
 sysctl net/ipv4/neigh/eth0/proxy_delay=0
-sysctl net/ipv6/conf/all/seg6_enabled=1
 sysctl net/ipv6/conf/eth0/proxy_ndp=1
-sysctl net/ipv6/conf/eth0/seg6_enabled=1
 sysctl net/ipv6/neigh/eth0/proxy_delay=0
-sysctl net/vrf/strict_mode=1
-route -6 fd5e:6e61:74::242:ac12:4/128 encap seg6local action End.DT46 vrftable 4600 dev berth-vrf table 254
+neigh 169.254.0.149 lladdr 86:07:b5:6d:7b:05 dev berth-tnl
+neigh fe80::95 lladdr 86:07:b5:6d:7b:05 dev berth-tnl
+neigh 169.254.0.212 lladdr 86:07:b5:6d:75:ec dev berth-tnl
+neigh fe80::d4 lladdr 86:07:b5:6d:75:ec dev berth-tnl
 route -4 172.18.200.1/32 dev berth-eip table 254
 route -6 fc00:f853:ccd:e793::c8:1/128 dev berth-eip table 254
-route -6 fd5e:6e61:74::242:ac12:2/128 via fc00:f853:ccd:e793::2 table 254
-route -4 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev berth-tnl table 21397
-route -6 ::/0 encap ip6 dst fd5e:6e61:74::242:ac12:2 hoplimit 64 dev berth-tnl table 21397
-route -6 fd5e:6e61:74::242:ac12:3/128 via fc00:f853:ccd:e793::3 table 254
-route -4 0.0.0.0/0 encap ip6 dst fd5e:6e61:74::242:ac12:3 hoplimit 64 dev berth-tnl table 21460
-route -6 ::/0 encap ip6 dst fd5e:6e61:74::242:ac12:3 hoplimit 64 dev berth-tnl table 21460
-rule -4 pref 900 iif berth-vrf lookup 254
-rule -6 pref 900 iif berth-vrf lookup 254
+route -6 throw fc00:f853:ccd:e793::2/128 table 21397
+route -4 0.0.0.0/0 encap ip6 id 83 dst fc00:f853:ccd:e793::2 hoplimit 64 csum via 169.254.0.149 dev berth-tnl onlink table 21397
+route -6 ::/0 encap ip6 id 83 dst fc00:f853:ccd:e793::2 hoplimit 64 csum via fe80::95 dev berth-tnl table 21397
+route -6 throw fc00:f853:ccd:e793::3/128 table 21460
+route -4 0.0.0.0/0 encap ip6 id 83 dst fc00:f853:ccd:e793::3 hoplimit 64 csum via 169.254.0.212 dev berth-tnl onlink table 21460
+route -6 ::/0 encap ip6 id 83 dst fc00:f853:ccd:e793::3 hoplimit 64 csum via fe80::d4 dev berth-tnl table 21460
 rule -4 pref 100 fwmark 0x95/0xff lookup 21397
 rule -6 pref 100 fwmark 0x95/0xff lookup 21397
 rule -4 pref 100 fwmark 0xd4/0xff lookup 21460

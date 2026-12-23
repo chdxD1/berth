@@ -224,7 +224,7 @@ func TestMetricsExhaustedAndCreateError(t *testing.T) {
 		objs = append(objs, &egressv1.PortBlock{
 			ObjectMeta: metav1.ObjectMeta{Name: alloc.BlockName("web", 4, int(s))},
 			Spec: egressv1.PortBlockSpec{EgressNAT: "web", Family: egressv1.FamilyIPv4, EgressIP: "172.18.0.200",
-				Start: s, End: s + 511, NodeName: "n2", NodeSID: "fd5e:6e61:74::2", NodeAddress: "fc00::2"},
+				Start: s, End: s + 511, NodeName: "n2", NodeAddress: "fc00::2"},
 		})
 	}
 	e := newEnv(t, objs...)
@@ -357,12 +357,12 @@ func TestMetricsGatewayAndRemote(t *testing.T) {
 	remote := &egressv1.PortBlock{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-v4-2048"},
 		Spec: egressv1.PortBlockSpec{EgressNAT: "web", Family: egressv1.FamilyIPv4, EgressIP: "172.18.0.200",
-			Start: 2048, End: 2559, NodeName: "n2", NodeSID: "fd5e:6e61:74::2", NodeAddress: "fc00::2"},
+			Start: 2048, End: 2559, NodeName: "n2", NodeAddress: "fc00::2"},
 	}
 	remote2 := &egressv1.PortBlock{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-v4-3072"},
 		Spec: egressv1.PortBlockSpec{EgressNAT: "web", Family: egressv1.FamilyIPv4, EgressIP: "172.18.0.200",
-			Start: 3072, End: 3583, NodeName: "n2", NodeSID: "fd5e:6e61:74::2", NodeAddress: "fc00::2"},
+			Start: 3072, End: 3583, NodeName: "n2", NodeAddress: "fc00::2"},
 	}
 	e := newEnv(t, append(baseObjs(), remote, remote2)...)
 	m := metricsOf(t, e)

@@ -52,12 +52,14 @@ table inet berth {
 	chain e1_v4 {
 		meta l4proto { tcp, udp, sctp, icmp } snat ip to 172.18.201.1:1024-1087
 	}
-	# packets for this node's SID (SRv6 return traffic from the gateway), for observability
-	counter sid_rx {
+	# return traffic decapsulated on this node (steered here by a gateway), for observability
+	counter tunnel_rx {
 	}
-	chain sid_watch {
+	chain tunnel_watch {
 		type filter hook prerouting priority raw; policy accept;
-		ip6 daddr fd5e:6e61:74::242:ac12:4 counter name "sid_rx"
+		iifname "berth-tnl" counter name "tunnel_rx"
+		iifname "berth-tnl" ip daddr != { 172.18.200.1, 172.18.201.1 } drop
+		iifname "berth-tnl" ip6 daddr != fc00:f853:ccd:e793::c8:1 drop
 	}
 	# leak guard (forward, before nat): drop or hold what must not leave un-NATed
 	chain guard {
@@ -109,7 +111,7 @@ table inet berth {
 	# are not listed and stay with local conntrack
 	chain steer {
 		type filter hook prerouting priority raw; policy accept;
-		ip daddr 172.18.200.1 iifname != "berth-vrf" jump x0_v4
-		ip6 daddr fc00:f853:ccd:e793::c8:1 iifname != "berth-vrf" jump x1_v6
+		ip daddr 172.18.200.1 iifname != "berth-tnl" jump x0_v4
+		ip6 daddr fc00:f853:ccd:e793::c8:1 iifname != "berth-tnl" jump x1_v6
 	}
 }

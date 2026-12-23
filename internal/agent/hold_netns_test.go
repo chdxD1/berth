@@ -25,7 +25,7 @@ import (
 // a scratch network namespace (it creates two more):
 //
 //	go test -c -o /tmp/agent.test ./internal/agent
-//	sudo ip netns add srv6h && sudo BERTH_NETNS_TEST=1 ip netns exec srv6h /tmp/agent.test -test.run HoldNetns -test.v
+//	sudo ip netns add berthh && sudo BERTH_NETNS_TEST=1 ip netns exec berthh /tmp/agent.test -test.run HoldNetns -test.v
 func TestHoldNetnsIntegration(t *testing.T) {
 	if os.Getenv("BERTH_NETNS_TEST") != "1" || os.Geteuid() != 0 {
 		t.Skip("set BERTH_NETNS_TEST=1 and run as root in a scratch netns")
@@ -65,7 +65,7 @@ ip netns exec %[2]s ip link set w0 address 02:00:00:00:00:01`, pod, world))
 		if active {
 			b4, b6 = []dataplane.PortRange{{Start: 20000, End: 20063}}, []dataplane.PortRange{{Start: 30000, End: 30063}}
 		}
-		return dataplane.Normalize(dataplane.State{NodeName: "n1", LocalSID: netip.MustParseAddr("fd5e:6e61:74::4"), Egresses: []dataplane.EgressState{{Name: "h", Families: []dataplane.FamilyState{
+		return dataplane.Normalize(dataplane.State{NodeName: "n1", Egresses: []dataplane.EgressState{{Name: "h", Families: []dataplane.FamilyState{
 			{Family: 4, EgressIP: eip4, LocalPodIPs: []netip.Addr{netip.MustParseAddr("10.99.0.2")}, ActiveBlocks: b4, OnUnavailable: dataplane.UnavailableHold,
 				Destinations: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, ExcludedCIDRs: []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24")}},
 			{Family: 6, EgressIP: eip6, LocalPodIPs: []netip.Addr{netip.MustParseAddr("fd99::2")}, ActiveBlocks: b6, OnUnavailable: dataplane.UnavailableHold,
@@ -94,11 +94,11 @@ else:
     try: s.connect((dst, 9000))
     except Exception: pass
 `
-	_ = os.WriteFile("/tmp/srv6h-send.py", []byte(send), 0o644)
+	_ = os.WriteFile("/tmp/berthh-send.py", []byte(send), 0o644)
 	burst := func() {
 		for _, f := range []struct{ fam, dst string }{{"4", "172.18.250.10"}, {"6", "fc00:f853:ccd:e793::250:10"}} {
 			for _, p := range []string{"udp", "tcp", "sctp"} {
-				_ = exec.Command("ip", "netns", "exec", pod, "python3", "/tmp/srv6h-send.py", p, f.fam, f.dst).Start()
+				_ = exec.Command("ip", "netns", "exec", pod, "python3", "/tmp/berthh-send.py", p, f.fam, f.dst).Start()
 			}
 			ping := "ping"
 			if f.fam == "6" {
@@ -108,7 +108,7 @@ else:
 		}
 	}
 	capture := func() (*exec.Cmd, string) {
-		f := fmt.Sprintf("/tmp/srv6h-%d.txt", time.Now().UnixNano())
+		f := fmt.Sprintf("/tmp/berthh-%d.txt", time.Now().UnixNano())
 		c := exec.Command("sh", "-c", "exec ip netns exec "+world+" tcpdump -nn -l -i w0 'ip or (ip6 and not icmp6[0] >= 133)' > "+f+" 2>/dev/null")
 		if err := c.Start(); err != nil {
 			t.Fatal(err)

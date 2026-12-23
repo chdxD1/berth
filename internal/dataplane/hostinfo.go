@@ -13,10 +13,11 @@ type Current struct {
 	Routes  []Route // Family/Table/Dst identify a route; the next hop is informational
 	Rules   []Rule
 	Proxies []Proxy
+	Neighs  []Neigh
 }
 
 // Netlink is the rtnetlink access of the Linux dataplane: reading the host's
-// devices and the agent-owned routes, rules and proxy neighbour entries, and
+// devices and the agent-owned routes, rules and neighbour entries, and
 // executing plan operations. The real implementation talks rtnetlink directly
 // (netlink_linux.go); tests use a fake.
 type Netlink interface {
@@ -25,8 +26,8 @@ type Netlink interface {
 	// DefaultDev returns the device of the first default route of family fam
 	// in the main table ("" if none has a device).
 	DefaultDev(ctx context.Context, fam int) (string, error)
-	// Owned returns the routes (all tables), rules and proxy neighbour
-	// entries of family fam with protocol RouteProto.
+	// Owned returns the routes (all tables), rules, proxy neighbour entries
+	// and permanent neighbour entries of family fam with protocol RouteProto.
 	Owned(ctx context.Context, fam int) (Current, error)
 	// Do executes one operation.
 	Do(ctx context.Context, op Op) error

@@ -19,12 +19,11 @@ import (
 type PortRange struct{ Start, End uint16 }
 
 // RemoteBlock is a block owned by another node; the gateway steers return
-// traffic for it to NodeSID over SRv6.
+// traffic for it to NodeAddr through the VXLAN tunnel.
 type RemoteBlock struct {
 	Range    PortRange
 	NodeName string
-	NodeSID  netip.Addr // SRv6 SID of the owning node
-	NodeAddr netip.Addr // owning node's IPv6 InternalIP
+	NodeAddr netip.Addr // owning node's tunnel endpoint: one of its InternalIPs (IPv4 or IPv6)
 }
 
 // UnavailablePolicy is what happens to traffic of a selected pod to a
@@ -67,7 +66,6 @@ type EgressState struct {
 // State is the full desired dataplane state of one node.
 type State struct {
 	NodeName string
-	LocalSID netip.Addr // this node's SRv6 SID
 	Egresses []EgressState
 }
 
@@ -101,7 +99,7 @@ func cmpPrefix(a, b netip.Prefix) int {
 // Normalize returns a deep copy of s with every slice sorted and nil/empty
 // slices unified (nil), so that equal inputs produce equal States.
 func Normalize(s State) State {
-	out := State{NodeName: s.NodeName, LocalSID: s.LocalSID}
+	out := State{NodeName: s.NodeName}
 	for _, e := range s.Egresses {
 		ne := EgressState{Name: e.Name}
 		for _, f := range e.Families {

@@ -13,7 +13,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -75,7 +74,8 @@ func envOr(key, def string) string {
 func runAgent(args []string) error {
 	cfg := agent.DefaultConfig()
 	fs := flag.NewFlagSet("agent", flag.ExitOnError)
-	var sidPrefix, dpKind, metricsAddr, probeAddr, markMask, snatMark string
+	var tunnelFamily, dpKind, metricsAddr, probeAddr, markMask, snatMark string
+	var tunnelPort uint
 	var metricsSecure bool
 	var chainMode, confDir, binDir, pluginSrc, socket, entrySocket, regDir, failPolicy string
 	var pluginTimeout, holdTimeout time.Duration
@@ -85,7 +85,8 @@ func runAgent(args []string) error {
 	fs.StringVar(&cfg.NodeName, "node-name", os.Getenv("NODE_NAME"), "name of this node (env NODE_NAME)")
 	fs.StringVar(&cfg.Namespace, "namespace", envOr("POD_NAMESPACE", "berth-system"), "namespace for gateway leases and of the agent pod (env POD_NAMESPACE)")
 	fs.StringVar(&cfg.PodName, "pod-name", os.Getenv("POD_NAME"), "the agent's own pod, annotated with the announce mode Service egresses it steers (env POD_NAME; empty: not reported)")
-	fs.StringVar(&sidPrefix, "sid-prefix", cfg.SIDPrefix.String(), "SRv6 SID prefix; SID = prefix bits + low 64 bits of the node IPv6 InternalIP")
+	fs.StringVar(&tunnelFamily, "tunnel-family", "auto", "address family of the VXLAN tunnel that carries return traffic from the gateway to this node: ipv4|ipv6 use the node's first InternalIP of that family, auto its first InternalIP")
+	fs.UintVar(&tunnelPort, "tunnel-port", uint(dataplane.DefaultTunnelPort), "UDP port of that tunnel; the same on every node and different from the port of the CNI's own VXLAN or Geneve device")
 	fs.StringVar(&dpKind, "dataplane", "fake", "dataplane implementation: fake|linux")
 	fs.StringVar(&markMask, "fwmark-mask", fmt.Sprintf("%#x", dataplane.DefaultMarkMask),
 		"contiguous fwmark mask reserved for gateway steering (must not overlap marks used by kube-proxy/CNI)")
@@ -140,11 +141,18 @@ func runAgent(args []string) error {
 	if cfg.NodeName == "" {
 		return fmt.Errorf("--node-name or NODE_NAME is required")
 	}
-	p, err := netip.ParsePrefix(sidPrefix)
-	if err != nil || !p.Addr().Is6() || p.Bits() > 64 {
-		return fmt.Errorf("invalid --sid-prefix %q: need an IPv6 prefix of at most /64", sidPrefix)
+	switch tunnelFamily {
+	case "auto":
+	case "ipv4":
+		cfg.TunnelFamily = 4
+	case "ipv6":
+		cfg.TunnelFamily = 6
+	default:
+		return fmt.Errorf("invalid --tunnel-family %q: want auto, ipv4 or ipv6", tunnelFamily)
 	}
-	cfg.SIDPrefix = p
+	if tunnelPort == 0 || tunnelPort > 65535 {
+		return fmt.Errorf("invalid --tunnel-port %d", tunnelPort)
+	}
 	var devs []string
 	for _, d := range strings.Split(bpfDivertDevs, ",") {
 		if d = strings.TrimSpace(d); d != "" {
@@ -164,7 +172,7 @@ func runAgent(args []string) error {
 	if aheadOf == nil {
 		aheadOf = []string{} // empty flag: no program is treated as the CNI's
 	}
-	dp, err := newDataplane(dpKind, markMask, snatMark, uint16(holdQueue), bpfDivert == "on", devs, aheadOf)
+	dp, err := newDataplane(dpKind, markMask, snatMark, uint16(holdQueue), uint16(tunnelPort), bpfDivert == "on", devs, aheadOf)
 	if err != nil {
 		return err
 	}
@@ -201,7 +209,7 @@ func runAgent(args []string) error {
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		return err
 	}
-	ctrl.Log.Info("starting agent", "node", cfg.NodeName, "dataplane", dpKind, "sidPrefix", p.String(), "cniChain", chainMode, "cniSocket", socket, "holdQueue", opts.HoldQueue, "bpfDivert", bpfDivert)
+	ctrl.Log.Info("starting agent", "node", cfg.NodeName, "dataplane", dpKind, "tunnelFamily", tunnelFamily, "tunnelPort", tunnelPort, "cniChain", chainMode, "cniSocket", socket, "holdQueue", opts.HoldQueue, "bpfDivert", bpfDivert)
 	return mgr.Start(ctrl.SetupSignalHandler())
 }
 
@@ -263,12 +271,13 @@ func metricsOptions(addr string, secure bool) metricsserver.Options {
 
 func durPtr(d time.Duration) *time.Duration { return &d }
 
-func newDataplane(kind, markMask, snatMark string, holdQueue uint16, bpfDivert bool, divertDevs, divertAheadOf []string) (dataplane.Dataplane, error) {
+func newDataplane(kind, markMask, snatMark string, holdQueue, tunnelPort uint16, bpfDivert bool, divertDevs, divertAheadOf []string) (dataplane.Dataplane, error) {
 	if kind != "linux" {
 		return dataplane.New(kind)
 	}
 	opt := dataplane.DefaultOptions()
 	opt.HoldQueue = holdQueue
+	opt.TunnelPort = tunnelPort
 	m, err := strconv.ParseUint(markMask, 0, 32)
 	if err != nil {
 		return nil, fmt.Errorf("invalid --fwmark-mask %q: %w", markMask, err)

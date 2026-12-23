@@ -47,7 +47,7 @@ nft_counter() { # node name -> packets (0 if absent)
 svc_counters() { # node egress fam
   echo "$(nft_counter "$1" "rx_v$3_$2") $(nft_counter "$1" "local_v$3_$2") $(nft_counter "$1" "unsteered_v$3_$2")"
 }
-# snapshot of all nodes: "node:rx:local:unsteered:sid_rx ..."; one atomic
+# snapshot of all nodes: "node:rx:local:unsteered:tunnel_rx ..."; one atomic
 # counter dump per node (a packet between separate reads would make the
 # counters of one node disagree)
 svc_snap() { # egress fam
@@ -56,11 +56,11 @@ svc_snap() { # egress fam
     out+="$n:$(nx "$n" nft list counters table inet berth 2>/dev/null | awk -v e="$1" -v f="$2" '
       /^\tcounter / {name=$2}
       /packets/ {v[name]=$2}
-      END {printf "%d:%d:%d:%d", v["rx_v" f "_" e], v["local_v" f "_" e], v["unsteered_v" f "_" e], v["sid_rx"]}') "
+      END {printf "%d:%d:%d:%d", v["rx_v" f "_" e], v["local_v" f "_" e], v["unsteered_v" f "_" e], v["tunnel_rx"]}') "
   done
   echo "$out"
 }
-# svc_delta <before> <after> <field 1=rx 2=local 3=unsteered 4=sid> -> "node:delta ..." (nonzero only)
+# svc_delta <before> <after> <field 1=rx 2=local 3=unsteered 4=tunnel_rx> -> "node:delta ..." (nonzero only)
 svc_delta() {
   python3 - "$1" "$2" "$3" <<'EOF'
 import sys
@@ -181,7 +181,7 @@ world_listeners() {
 # One flow from the pod; passes when world saw the egress IP and a port of the
 # node's blocks, and the counters show where the reply arrived: on the
 # owning node itself (local) or on another node that steered it there
-# (sid_rx of the owner grew). Prints the receiving node to SVC_LAST_RX.
+# (tunnel_rx of the owner grew). Prints the receiving node to SVC_LAST_RX.
 SVC_LAST_RX=""
 svc_check() {
   local g=$1 e=$2 n=$3 pod=$4 f=$5 proto=$6 w=$7 dst4=$8 dst6=$9 label=${10:-} eip blocks before after out addr port why="" rx loc sid path
@@ -211,8 +211,8 @@ svc_check() {
     path="local on $n (local +$(echo "$loc" | tr ' ' '\n' | grep "^$n:" | cut -d: -f2))"
     echo "$loc" | tr ' ' '\n' | grep -q "^$n:" || why+=" received-on-owner-but-local-counter-unchanged"
   else
-    path="received on $SVC_LAST_RX, steered to $n (sid_rx +$(echo "$sid" | tr ' ' '\n' | grep "^$n:" | cut -d: -f2))"
-    echo "$sid" | tr ' ' '\n' | grep -q "^$n:" || why+=" no-SRv6-return-on-owner"
+    path="received on $SVC_LAST_RX, steered to $n (tunnel_rx +$(echo "$sid" | tr ' ' '\n' | grep "^$n:" | cut -d: -f2))"
+    echo "$sid" | tr ' ' '\n' | grep -q "^$n:" || why+=" no-tunnel-return-on-owner"
   fi
   if [ -z "$why" ]; then
     mrecord "$g" "${label:-$n v$f $proto}" PASS "world saw $addr port/id $port in [$blocks]; $path"
@@ -689,7 +689,7 @@ phase_svc_bgp() {
 # Sequential TCP flows (v4 and v6) from the pod on W1, nothing else talking to
 # the egress IP: every flow's replies must be counted (rx) by exactly one
 # node, and the owner W1 either kept them (its local counter) or got them over
-# SRv6 (its sid_rx); the distribution over the nodes is the router's ECMP hash.
+# the tunnel (its tunnel_rx); the distribution over the nodes is the router's ECMP hash.
 svc_ecmp_flows() { # group egress
   local g=$1 e=$2 pod f i before after out port okc tot per local steered rxn conf bad
   pod=$(svc_pod_on "$e" "$W1")
@@ -712,16 +712,16 @@ svc_ecmp_flows() { # group egress
         svc_delta "$before" "$after" 2 | tr ' ' '\n' | grep -q "^$W1:" && conf=$((conf+1)) || bad+="flow$i:local-counter-unchanged "
       else
         steered=$((steered+1))
-        svc_delta "$before" "$after" 4 | tr ' ' '\n' | grep -q "^$W1:" && conf=$((conf+1)) || bad+="flow$i:via-$rxn-but-no-sid_rx-on-$W1 "
+        svc_delta "$before" "$after" 4 | tr ' ' '\n' | grep -q "^$W1:" && conf=$((conf+1)) || bad+="flow$i:via-$rxn-but-no-tunnel_rx-on-$W1 "
       fi
     done
     tafter=$(svc_snap "$e" "$f")
     per=""; for n in "$CP" "$W1" "$W2"; do per+="$n=${cnt[$n]:-0} "; done
     check "$g" "ECMP v$f: $SVC_ECMP_FLOWS TCP flows from $W1 all answered" "$okc/$tot ok ${bad:+($bad)}" test "$okc" = "$tot"
     check "$g" "ECMP v$f: replies arrived on >= 2 different nodes" "flows per receiving node: $per" test "$( for n in "$CP" "$W1" "$W2"; do [ "${cnt[$n]:-0}" -gt 0 ] && echo x; done | wc -l)" -ge 2
-    check "$g" "ECMP v$f: on the owner ($W1: local) and on others (steered to it)" "local=$local steered=$steered; every flow on exactly one node and confirmed by local/sid_rx: $conf/$okc ${bad:+($bad)}" \
+    check "$g" "ECMP v$f: on the owner ($W1: local) and on others (steered to it)" "local=$local steered=$steered; every flow on exactly one node and confirmed by local/tunnel_rx: $conf/$okc ${bad:+($bad)}" \
       test "$local" -ge 1 -a "$steered" -ge 1 -a "$conf" = "$okc"
-    echo "    ECMP v$f per-node packet counters during the flows: rx [$(svc_delta "$tbefore" "$tafter" 1)] local [$(svc_delta "$tbefore" "$tafter" 2)] sid_rx [$(svc_delta "$tbefore" "$tafter" 4)]"
+    echo "    ECMP v$f per-node packet counters during the flows: rx [$(svc_delta "$tbefore" "$tafter" 1)] local [$(svc_delta "$tbefore" "$tafter" 2)] tunnel_rx [$(svc_delta "$tbefore" "$tafter" 4)]"
     unset cnt
   done
 }

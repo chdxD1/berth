@@ -40,8 +40,11 @@ type Config struct {
 	Namespace string // namespace for gateway leases (and of the agent pod)
 	// PodName is the agent's own pod, annotated with the Service-mode
 	// egresses it steers (egressv1.AnnotationSteering); "" disables it.
-	PodName         string
-	SIDPrefix       netip.Prefix
+	PodName string
+	// TunnelFamily selects the InternalIP of this node that other nodes send
+	// its return traffic to (the VXLAN underlay): 4 or 6 for the first one of
+	// that family, 0 for the first one of any family.
+	TunnelFamily    int
 	SyncPeriod      time.Duration
 	ResyncPeriod    time.Duration // force dataplane Apply at least this often
 	GrowThreshold   float64
@@ -58,7 +61,6 @@ type Config struct {
 // DefaultConfig returns the documented defaults.
 func DefaultConfig() Config {
 	return Config{
-		SIDPrefix:       netip.MustParsePrefix("fd5e:6e61:74::/64"),
 		SyncPeriod:      10 * time.Second,
 		ResyncPeriod:    60 * time.Second,
 		GrowThreshold:   0.7,
@@ -241,14 +243,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 		return res, err
 	}
-	nodeAddr, ok := nodeIPv6(&node)
-	var sid netip.Addr
-	if ok {
-		sid, ok = SIDFor(r.Cfg.SIDPrefix, nodeAddr)
-	}
+	nodeAddr, ok := nodeTunnelAddr(&node, r.Cfg.TunnelFamily)
 	if !ok {
-		logger.Info("node has no usable IPv6 InternalIP; cannot participate", "node", node.Name)
-		r.event(&node, corev1.EventTypeWarning, "NoIPv6InternalIP", "node has no IPv6 InternalIP (or the SID prefix is unusable); not participating in berth")
+		logger.Info("node has no usable InternalIP for the return tunnel; cannot participate", "node", node.Name, "tunnelFamily", r.Cfg.TunnelFamily)
+		r.event(&node, corev1.EventTypeWarning, "NoTunnelAddress", "node has no InternalIP of the tunnel address family (--tunnel-family); not participating in berth")
 		r.Elector.Sync(ctx, nil)
 		return res, nil
 	}
@@ -298,7 +296,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 	}
 
-	st := dataplane.State{NodeName: node.Name, LocalSID: sid}
+	st := dataplane.State{NodeName: node.Name}
 	var errs []error
 	byName := map[string]*egressv1.EgressNAT{}
 	snap := nodeSnap{grow: r.Cfg.GrowThreshold, shrink: r.Cfg.ShrinkThreshold, gateway: map[string]bool{}}
@@ -316,7 +314,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		// dataplane is still applied with what is known, so newly registered
 		// pods are covered by the onUnavailable rules (the error is returned
 		// afterwards and the sync retried).
-		es, retry, err := r.syncEgress(ctx, e, &node, nodeAddr, sid, local, nsLabels, blocks, eligible[e.Name], nodeIPs, now, &snap)
+		es, retry, err := r.syncEgress(ctx, e, &node, nodeAddr, local, nsLabels, blocks, eligible[e.Name], nodeIPs, now, &snap)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("egressnat %s: %w", e.Name, err))
 			retry = true
@@ -427,15 +425,22 @@ func nodeInternalPrefixes(nodes []corev1.Node) []netip.Prefix {
 	return out
 }
 
-func nodeIPv6(n *corev1.Node) (netip.Addr, bool) {
+// nodeTunnelAddr returns the node's tunnel endpoint: its first InternalIP of
+// family fam (4 or 6; 0: of any family).
+func nodeTunnelAddr(n *corev1.Node, fam int) (netip.Addr, bool) {
 	for _, a := range n.Status.Addresses {
 		if a.Type != corev1.NodeInternalIP {
 			continue
 		}
 		ip, err := netip.ParseAddr(a.Address)
-		if err == nil && ip.Is6() && !ip.Is4In6() && !ip.IsLinkLocalUnicast() {
-			return ip, true
+		if err != nil {
+			continue
 		}
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || (fam == 4 && !ip.Is4()) || (fam == 6 && !ip.Is6()) {
+			continue
+		}
+		return ip, true
 	}
 	return netip.Addr{}, false
 }
@@ -602,7 +607,7 @@ func policyOf(e *egressv1.EgressNAT) dataplane.UnavailablePolicy {
 // syncEgress decides blocks for one egress and returns its desired state.
 // API write errors are returned together with the best state that can be
 // applied without them (never a nil state because of an API error).
-func (r *Reconciler) syncEgress(ctx context.Context, e *egressv1.EgressNAT, node *corev1.Node, nodeAddr, sid netip.Addr,
+func (r *Reconciler) syncEgress(ctx context.Context, e *egressv1.EgressNAT, node *corev1.Node, nodeAddr netip.Addr,
 	pods []localPod, nsLabels map[string]map[string]string, all []egressv1.PortBlock, eligible bool, nodeIPs []netip.Prefix, now time.Time, snap *nodeSnap) (*dataplane.EgressState, bool, error) {
 	var apiErrs []error
 
@@ -756,7 +761,7 @@ func (r *Reconciler) syncEgress(ctx context.Context, e *egressv1.EgressNAT, node
 			}
 		}
 		if d.Claim {
-			nb, outcome, err := r.claim(ctx, e, node, fam, ip, cfg, sid, nodeAddr, taken)
+			nb, outcome, err := r.claim(ctx, e, node, fam, ip, cfg, nodeAddr, taken)
 			if err != nil {
 				apiErrs = append(apiErrs, err)
 				outcome = claimRetry
@@ -792,13 +797,12 @@ func (r *Reconciler) syncEgress(ctx context.Context, e *egressv1.EgressNAT, node
 		}
 		if steer[fam] {
 			for _, b := range remote {
-				na, err1 := netip.ParseAddr(b.Spec.NodeAddress)
-				ns, err2 := netip.ParseAddr(b.Spec.NodeSID)
-				if err1 != nil || err2 != nil {
+				na, err := netip.ParseAddr(b.Spec.NodeAddress)
+				if err != nil {
 					continue
 				}
 				fs.RemoteBlocks = append(fs.RemoteBlocks, dataplane.RemoteBlock{
-					Range: toRange(b), NodeName: b.Spec.NodeName, NodeSID: ns, NodeAddr: na})
+					Range: toRange(b), NodeName: b.Spec.NodeName, NodeAddr: na.Unmap()})
 			}
 		}
 		for _, p := range excluded {
@@ -896,7 +900,7 @@ const (
 // claim creates one PortBlock using the deterministic name, trying candidates
 // in node-specific order until one Create succeeds.
 func (r *Reconciler) claim(ctx context.Context, e *egressv1.EgressNAT, node *corev1.Node, fam egressv1.Family, ip netip.Addr,
-	cfg alloc.Config, sid, nodeAddr netip.Addr, taken []alloc.Block) (*egressv1.PortBlock, claimOutcome, error) {
+	cfg alloc.Config, nodeAddr netip.Addr, taken []alloc.Block) (*egressv1.PortBlock, claimOutcome, error) {
 
 	tries := 0
 	maxTries := r.Cfg.MaxClaimTries
@@ -926,7 +930,7 @@ func (r *Reconciler) claim(ctx context.Context, e *egressv1.EgressNAT, node *cor
 			Spec: egressv1.PortBlockSpec{
 				EgressNAT: e.Name, Family: fam, EgressIP: ip.String(),
 				Start: int32(c.Start), End: int32(c.End),
-				NodeName: node.Name, NodeSID: sid.String(), NodeAddress: nodeAddr.String(),
+				NodeName: node.Name, NodeAddress: nodeAddr.String(),
 			},
 			Status: egressv1.PortBlockStatus{State: egressv1.BlockActive},
 		}

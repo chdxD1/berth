@@ -94,35 +94,53 @@ func TestDecodeRoute(t *testing.T) {
 		return b
 	}
 	u32 := func(v uint32) []byte { return ne.AppendUint32(nil, v) }
-	seg := nl.NewRtAttr(unix.RTA_ENCAP, nil)
-	seg.AddRtAttr(nl.SEG6_LOCAL_ACTION, u32(seg6localActionEndDT46))
-	seg.AddRtAttr(nl.SEG6_LOCAL_VRFTABLE, u32(4600))
-	r, ok := decodeRoute(6, msg(unix.AF_INET6, 128, 254, RouteProto, nl.NewRtAttr(unix.RTA_DST, a("fd5e::4").AsSlice()),
-		nl.NewRtAttr(unix.RTA_ENCAP_TYPE, ne.AppendUint16(nil, nl.LWTUNNEL_ENCAP_SEG6_LOCAL)), seg, nl.NewRtAttr(unix.RTA_OIF, u32(5))))
-	if !ok || r.Key() != "6/254/fd5e::4/128" || r.DT46VRFTable != 4600 || r.OIF != 5 || r.Protocol != RouteProto {
-		t.Fatalf("seg6local %+v", r)
+	// a throw route (IPv6: the kernel dumps it with the loopback device)
+	m := nl.RtMsg{RtMsg: unix.RtMsg{Family: unix.AF_INET6, Dst_len: 128, Table: unix.RT_TABLE_UNSPEC, Protocol: RouteProto, Type: unix.RTN_THROW}}
+	r, ok := decodeRoute(6, append(append(append(m.Serialize(), nl.NewRtAttr(unix.RTA_DST, a("fc00::3").AsSlice()).Serialize()...),
+		nl.NewRtAttr(unix.RTA_TABLE, u32(21460)).Serialize()...), nl.NewRtAttr(unix.RTA_OIF, u32(1)).Serialize()...))
+	if !ok || r.Key() != "6/21460/fc00::3/128" || !r.Throw || r.Protocol != RouteProto {
+		t.Fatalf("throw %+v", r)
 	}
-	// ip6 encap as the kernel dumps it (id, dst, src, ttl, tc, flags), default
-	// route (no RTA_DST) in a table >= 256
+	// ip encap as the kernel dumps it (id, dst, src, ttl, tos, flags), default
+	// route (no RTA_DST) in a table >= 256, on-link gateway
+	id := []byte{0, 0, 0, 0, 0, 0, 0, TunnelVNI}
+	ip4 := nl.NewRtAttr(unix.RTA_ENCAP, nil)
+	ip4.AddRtAttr(lwtunnelIPID, id)
+	ip4.AddRtAttr(lwtunnelIPDst, a("172.18.0.3").AsSlice())
+	ip4.AddRtAttr(3, make([]byte, 4))
+	ip4.AddRtAttr(lwtunnelIPTTL, []byte{64})
+	ip4.AddRtAttr(5, []byte{0})
+	ip4.AddRtAttr(6, []byte{0, 0})
+	r, ok = decodeRoute(4, msg(unix.AF_INET, 0, unix.RT_TABLE_UNSPEC, RouteProto, nl.NewRtAttr(unix.RTA_TABLE, u32(21460)),
+		nl.NewRtAttr(unix.RTA_ENCAP_TYPE, ne.AppendUint16(nil, nl.LWTUNNEL_ENCAP_IP)), ip4,
+		nl.NewRtAttr(unix.RTA_GATEWAY, a("169.254.0.212").AsSlice()), nl.NewRtAttr(unix.RTA_OIF, u32(5))))
+	if !ok || r.Key() != "4/21460/0.0.0.0/0" || r.EncapDst != a("172.18.0.3") || r.EncapTTL != 64 || r.EncapID != TunnelVNI ||
+		r.Via != a("169.254.0.212") || r.OIF != 5 || r.Throw {
+		t.Fatalf("ip encap %+v", r)
+	}
+	// ip6 encap (id, dst, src, hoplimit, tc, flags)
 	ip6 := nl.NewRtAttr(unix.RTA_ENCAP, nil)
-	ip6.AddRtAttr(nl.LWTUNNEL_IP6_ID, make([]byte, 8))
-	ip6.AddRtAttr(nl.LWTUNNEL_IP6_DST, a("fd5e::3").AsSlice())
+	ip6.AddRtAttr(nl.LWTUNNEL_IP6_ID, id)
+	ip6.AddRtAttr(nl.LWTUNNEL_IP6_DST, a("fc00::3").AsSlice())
 	ip6.AddRtAttr(nl.LWTUNNEL_IP6_SRC, make([]byte, 16))
 	ip6.AddRtAttr(nl.LWTUNNEL_IP6_HOPLIMIT, []byte{64})
 	ip6.AddRtAttr(nl.LWTUNNEL_IP6_TC, []byte{0})
-	ip6.AddRtAttr(nl.LWTUNNEL_IP6_FLAGS, []byte{0, 0})
-	r, ok = decodeRoute(4, msg(unix.AF_INET, 0, unix.RT_TABLE_UNSPEC, RouteProto, nl.NewRtAttr(unix.RTA_TABLE, u32(21460)),
+	ip6.AddRtAttr(nl.LWTUNNEL_IP6_FLAGS, []byte{0, 1})
+	r, ok = decodeRoute(6, msg(unix.AF_INET6, 0, unix.RT_TABLE_UNSPEC, RouteProto, nl.NewRtAttr(unix.RTA_TABLE, u32(21460)),
 		nl.NewRtAttr(unix.RTA_ENCAP_TYPE, ne.AppendUint16(nil, nl.LWTUNNEL_ENCAP_IP6)), ip6))
-	if !ok || r.Key() != "4/21460/0.0.0.0/0" || r.EncapDst != a("fd5e::3") || r.EncapHopLimit != 64 {
+	if !ok || r.Key() != "6/21460/::/0" || r.EncapDst != a("fc00::3") || r.EncapTTL != 64 || r.EncapID != TunnelVNI {
 		t.Fatalf("ip6 encap %+v", r)
 	}
 	if _, ok := decodeRoute(4, msg(unix.AF_INET6, 0, 254, 0)); ok {
 		t.Fatal("wrong family must be skipped")
 	}
-	enc, _ := (&ip6Encap{Dst: a("fd5e::3"), HopLimit: 64}).Encode()
-	var back ip6Encap
-	if err := back.Decode(enc); err != nil || back != (ip6Encap{Dst: a("fd5e::3"), HopLimit: 64}) {
-		t.Fatalf("ip6 encap round trip %+v %v", back, err)
+	for _, dst := range []string{"172.18.0.3", "fc00::3"} {
+		want := tunnelEncap{Dst: a(dst), ID: TunnelVNI, TTL: 64}
+		enc, _ := want.Encode()
+		back := tunnelEncap{Dst: a(dst)} // the encap type selects the attribute set
+		if err := back.Decode(enc); err != nil || back != want {
+			t.Fatalf("tunnel encap round trip %+v %v", back, err)
+		}
 	}
 }
 
@@ -367,7 +385,7 @@ func measure(reps int, f func() (child cost)) cost {
 //
 //	sudo sysctl -w net.netfilter.nf_conntrack_max=262144
 //	sudo BERTH_NETNS_TEST=1 BERTH_CT_BENCH=200000 [BERTH_CONNTRACK_BIN=/path/conntrack] \
-//	  ip netns exec srv6t ./dataplane.test -test.run ConntrackLargeTable -test.v
+//	  ip netns exec bertht ./dataplane.test -test.run ConntrackLargeTable -test.v
 func TestConntrackLargeTable(t *testing.T) {
 	needNetns(t)
 	total, _ := strconv.Atoi(os.Getenv("BERTH_CT_BENCH"))
