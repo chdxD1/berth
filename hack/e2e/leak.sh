@@ -513,7 +513,7 @@ leak_agent_restart() {
   local loaded; loaded=$(kc -n "$SYS_NS" logs "$(agent_pod "$L")" 2>/dev/null | grep -o '"msg":"loaded CNI registrations","count":[0-9]*' | grep -o '[0-9]*$' | head -1)
   check $g "agent restart: registrations survive" "$(echo "$regs0" | wc -w) active registrations before, $missing missing after; new agent loaded ${loaded:-0} files (tombstones of deleted pods included)" test "$missing" = 0 -a "${loaded:-0}" -ge "$(echo "$regs0" | wc -w)"
   local kip; kip=$(pod_ip "$keep" 4)
-  check $g "agent restart: running pod's address still in the dataplane" "$kip in table inet berth on $L" bash -c "sudo docker exec $L nft list table inet berth | grep -qwF '$kip'"
+  check $g "agent restart: running pod's address still in the dataplane" "$kip in table inet berth on $L" bash -c "$SUDO docker exec $L nft list table inet berth | grep -qwF '$kip'"
   local tot ok lk fl ll srcs rest
   read -r tot ok lk fl ll srcs rest < <(leak_analyze "$name")
   check $g "agent restart: no leak from pods started during the restart" "world: $tot packets, $ok from the EIP, $lk leaked ($srcs)" test "$lk" = 0 -a "$ok" -gt 0

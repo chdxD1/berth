@@ -13,6 +13,7 @@
 #                                   #   routing, netkit, Calico eBPF without natOutgoing; docs/cilium-ebpf.md)
 #   TUNNEL_FAMILY=ipv4|ipv6         # underlay of the VXLAN return tunnel (--tunnel-family; default: the nodes'
 #                                   #   first InternalIP, IPv4 in kind)
+#   SUDO=                           # run docker and kind without sudo (user in the docker group; not for svc-*)
 #
 # Groups of checks (PASS/FAIL/XFAIL per check, summary table at the end, exit 1
 # on any FAIL): alloc, matrix, negative, icmperr, bulk, failover, dest
@@ -60,7 +61,7 @@ EOF
     kindc create cluster --config "$cfg" --wait 0s || die "kind create cluster failed"
   fi
   kindc export kubeconfig --name "$CLUSTER" --kubeconfig "$KCFG" >/dev/null 2>&1
-  sudo chown "$(id -u):$(id -g)" "$KCFG"
+  $SUDO chown "$(id -u):$(id -g)" "$KCFG"
   (( created )) && install_cni
   kc wait --for=condition=Ready node --all --timeout=300s >/dev/null || die "nodes not ready"
 }

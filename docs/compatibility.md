@@ -294,6 +294,7 @@ Useful switches:
 - `KUBE_PROXY_MODE=iptables|nftables|ipvs` sets kube-proxy's mode in the kind cluster (default: iptables).
 - `CHAIN=auto|native|off` sets how the CNI chain plugin is installed. The default is `native` for Cilium (`cni.configMap`) and `auto` otherwise; see [cni-chaining.md](cni-chaining.md).
 - `TUNNEL_FAMILY=ipv4|ipv6` starts the agents with `--tunnel-family`, i.e. chooses the underlay of the VXLAN return tunnel (default: the nodes' first InternalIP, IPv4 in kind).
+- `SUDO=` (empty) runs docker and kind without sudo, for a user in the docker group. The `svc-*` groups still need root on the host.
 - `CILIUM_EXTRA="--set k=v"` passes extra `cilium install` settings.
 - `CALICO_VERSION` / `CILIUM_VERSION` override the pinned versions.
 

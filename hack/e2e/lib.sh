@@ -22,12 +22,15 @@ BULK_BYTES=500000
 log()  { printf '\033[1;34m==> %s\033[0m\n' "$*" >&2; }
 warn() { printf '\033[1;33m!!  %s\033[0m\n' "$*" >&2; }
 die()  { printf '\033[1;31mFATAL: %s\033[0m\n' "$*" >&2; exit 1; }
-d()    { sudo docker "$@"; }
-kindc() { sudo env "PATH=$PATH" kind "$@"; }
+# SUDO= (empty) runs docker and kind without sudo, for a user in the docker
+# group; the announce mode Service groups still need root on the host.
+SUDO=${SUDO-sudo}
+d()    { $SUDO docker "$@"; }
+kindc() { $SUDO env "PATH=$PATH" kind "$@"; }
 kc()   { kubectl --kubeconfig "$KCFG" "$@"; }
 kcn()  { kubectl --kubeconfig "$KCFG" -n "$NS" "$@"; }
-nx()   { local n=$1; shift; sudo docker exec "$n" "$@"; }        # exec in a kind node / world
-nsh()  { local n=$1; shift; sudo docker exec "$n" sh -c "$*"; }  # shell in a kind node / world
+nx()   { local n=$1; shift; $SUDO docker exec "$n" "$@"; }        # exec in a kind node / world
+nsh()  { local n=$1; shift; $SUDO docker exec "$n" sh -c "$*"; }  # shell in a kind node / world
 canon() { python3 -c 'import ipaddress,sys; print(ipaddress.ip_address(sys.argv[1].strip("[]")))' "$1" 2>/dev/null || echo "$1"; }
 now()  { date +%s; }
 
