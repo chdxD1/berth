@@ -82,6 +82,7 @@ const (
 
 	nfInetPrerouting  = 0 // NF_INET_PRE_ROUTING
 	nfInetForward     = 2 // NF_INET_FORWARD
+	nfInetLocalOut    = 3 // NF_INET_LOCAL_OUT
 	nfInetPostrouting = 4 // NF_INET_POST_ROUTING
 
 	nftPrioRaw    = -300 // NF_IP_PRI_RAW
@@ -177,9 +178,9 @@ type nftRule struct {
 // nftExpr is one rule expression. Which fields are used depends on Op; the
 // set mirrors what the kernel stores for each expression type.
 type nftExpr struct {
-	Op       string // meta metaset ct payload cmp bitwise lookup imm verdict nat numgen objref queue notrack fib
+	Op       string // meta metaset ct payload payloadset cmp bitwise lookup imm verdict nat numgen objref queue notrack fib
 	Key      uint32 // meta/ct key, payload base, cmp op, nat type, numgen type, objref type, fib result
-	Reg      uint32 // source register (lookup, cmp, bitwise, metaset), dest register (meta, ct, payload, imm, numgen)
+	Reg      uint32 // source register (lookup, cmp, bitwise, metaset, payloadset), dest register (meta, ct, payload, imm, numgen)
 	Dreg     uint32 // bitwise destination; lookup destination (with Map; 0 = verdict)
 	Off, Len uint32 // payload offset/length, bitwise length
 	Data     []byte // cmp / immediate data, bitwise mask
@@ -191,9 +192,9 @@ type nftExpr struct {
 	Verdict  *nftVerdict // verdict
 	Family   uint32      // nat
 	NatRegs  [4]uint32   // nat: addr_min, addr_max, proto_min, proto_max (0 = absent)
-	Flags    uint32      // nat flags, queue flags, fib flags
-	Num      uint32      // queue num, numgen modulus
-	Total    uint32      // queue total
+	Flags    uint32      // nat flags, queue flags, fib flags, payloadset checksum flags
+	Num      uint32      // queue num, numgen modulus, payloadset checksum type
+	Total    uint32      // queue total, payloadset checksum offset
 	NumgenOf uint32      // numgen offset
 }
 
@@ -218,6 +219,8 @@ func (e nftExpr) String() string {
 		return fmt.Sprintf("ct load key%d => reg %d", e.Key, e.Reg)
 	case "payload":
 		return fmt.Sprintf("payload load %db @ base%d + %d => reg %d", e.Len, e.Key, e.Off, e.Reg)
+	case "payloadset":
+		return fmt.Sprintf("payload write reg %d => %db @ base%d + %d csum_type %d csum_off %d csum_flags %#x", e.Reg, e.Len, e.Key, e.Off, e.Num, e.Total, e.Flags)
 	case "cmp":
 		op := "eq"
 		if e.Key == nftCmpNeq {
@@ -756,6 +759,16 @@ func l4protoSet(fam int, withICMP bool) *nftSet {
 		}
 	}
 	return anonSet(nftTypeInetProto, 1, byteKeys(ps...)...)
+}
+
+// xSaddr4Set is `ip saddr set <addr>`: the address is written with an update
+// of the IPv4 header checksum and, for TCP and UDP, of the pseudo header
+// checksum (flag 1, NFT_PAYLOAD_L4CSUM_PSEUDOHDR; ignored for ICMP).
+func xSaddr4Set(addr netip.Addr) []nftExpr {
+	return []nftExpr{
+		{Op: "imm", Reg: nftReg1, Data: addrBytes(addr)},
+		{Op: "payloadset", Key: nftPayloadNetwork, Off: 12, Len: 4, Reg: nftReg1, Num: 1, Total: 10, Flags: 1},
+	}
 }
 
 // xL4protoIn is `meta l4proto [!=] { tcp, udp, sctp, icmp[v6] }`.

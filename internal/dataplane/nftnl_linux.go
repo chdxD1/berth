@@ -327,8 +327,9 @@ func exprFromLib(e expr.Any, sets map[string]*nftSet) nftExpr {
 		}
 		return nftExpr{Op: "ct", Key: uint32(x.Key), Reg: x.Register}
 	case *expr.Payload:
-		if x.OperationType != expr.PayloadLoad {
-			return nftExpr{Op: fmt.Sprintf("unknown payload %+v", *x)}
+		if x.OperationType == expr.PayloadWrite {
+			return nftExpr{Op: "payloadset", Key: uint32(x.Base), Off: x.Offset, Len: x.Len, Reg: x.SourceRegister,
+				Num: uint32(x.CsumType), Total: x.CsumOffset, Flags: x.CsumFlags}
 		}
 		return nftExpr{Op: "payload", Key: uint32(x.Base), Off: x.Offset, Len: x.Len, Reg: x.DestRegister}
 	case *expr.Cmp:
@@ -548,6 +549,9 @@ func exprToLib(c *nftables.Conn, t *nftables.Table, e nftExpr) (expr.Any, error)
 		return &expr.Ct{Key: expr.CtKey(e.Key), Register: e.Reg}, nil
 	case "payload":
 		return &expr.Payload{OperationType: expr.PayloadLoad, DestRegister: e.Reg, Base: expr.PayloadBase(e.Key), Offset: e.Off, Len: e.Len}, nil
+	case "payloadset":
+		return &expr.Payload{OperationType: expr.PayloadWrite, SourceRegister: e.Reg, Base: expr.PayloadBase(e.Key), Offset: e.Off, Len: e.Len,
+			CsumType: expr.PayloadCsumType(e.Num), CsumOffset: e.Total, CsumFlags: e.Flags}, nil
 	case "cmp":
 		return &expr.Cmp{Op: expr.CmpOp(e.Key), Register: e.Reg, Data: e.Data}, nil
 	case "bitwise":

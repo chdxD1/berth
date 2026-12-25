@@ -93,4 +93,8 @@ table inet berth {
 	chain steer {
 		type filter hook prerouting priority raw; policy accept;
 	}
+	# "fragmentation needed" for return traffic that does not fit into the tunnel: from the egress IP
+	chain pmtu {
+		type filter hook output priority raw; policy accept;
+	}
 }

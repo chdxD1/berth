@@ -166,6 +166,11 @@ ip rule add pref 100 fwmark <mark of s>/<mask> lookup N       # both families
 - **Path MTU.** The inner packet is forwarded into a device with a smaller MTU, so the gateway's
   normal forwarding path answers with ICMP "fragmentation needed" / ICMPv6 "packet too big"
   [observed: the outside peer's route cache shows 1450 / 1430].
+  The kernel sends the IPv4 message from a node address; the `pmtu` chain (output hook) rewrites its
+  source to the egress IP, because networks that route or filter by source address do not deliver a
+  message from the node address to the peer [observed: without the rule the download of a full-size
+  response hung]. Over IPv6 the kernel uses the egress IP itself where it is a local address
+  (kube-vip); elsewhere the message leaves from the node address [inferred, not measured].
 
 **On the owning node:**
 

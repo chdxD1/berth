@@ -61,6 +61,7 @@ func TestRenderBaseChainsAlwaysPresent(t *testing.T) {
 	want := map[string]nftBase{
 		"tunnel_watch": {Type: "filter", Hook: nfInetPrerouting, Prio: -300, Policy: nfAccept},
 		"steer":        {Type: "filter", Hook: nfInetPrerouting, Prio: -300, Policy: nfAccept},
+		"pmtu":         {Type: "filter", Hook: nfInetLocalOut, Prio: -300, Policy: nfAccept},
 		"guard":        {Type: "filter", Hook: nfInetForward, Prio: 10, Policy: nfAccept},
 		"postrouting":  {Type: "nat", Hook: nfInetPostrouting, Prio: 90, Policy: nfAccept},
 	}
