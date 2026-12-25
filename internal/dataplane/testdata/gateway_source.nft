@@ -87,4 +87,9 @@ table inet berth {
 		ip6 daddr fc00:f853:ccd:e793::c8:1 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } @th,112,8 { 6, 17, 132 } @th,384,16 vmap { 2048-2111 : jump to_n212 }
 		ip6 daddr fc00:f853:ccd:e793::c8:1 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } @th,112,8 58 @th,384,8 128 @th,416,16 vmap { 2048-2111 : jump to_n212 }
 	}
+	# "fragmentation needed" for return traffic that does not fit into the tunnel: from the egress IP
+	chain pmtu {
+		type filter hook output priority raw; policy accept;
+		icmp type destination-unreachable icmp code frag-needed @th,192,32 0xac12c801 ip saddr set 172.18.200.1
+	}
 }

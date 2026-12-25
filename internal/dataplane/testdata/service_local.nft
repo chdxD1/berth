@@ -114,4 +114,9 @@ table inet berth {
 		ip daddr 172.18.200.1 iifname != "berth-tnl" jump x0_v4
 		ip6 daddr fc00:f853:ccd:e793::c8:1 iifname != "berth-tnl" jump x1_v6
 	}
+	# "fragmentation needed" for return traffic that does not fit into the tunnel: from the egress IP
+	chain pmtu {
+		type filter hook output priority raw; policy accept;
+		icmp type destination-unreachable icmp code frag-needed @th,192,32 0xac12c801 ip saddr set 172.18.200.1
+	}
 }

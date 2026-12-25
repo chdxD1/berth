@@ -583,7 +583,7 @@ func TestNetnsIntegration(t *testing.T) {
 	handles := func() string {
 		var hs []string
 		for _, line := range strings.Split(sh("nft -a list table inet berth"), "\n") {
-			if strings.HasPrefix(line, "table ") || (strings.Contains(line, "chain ") && slices.ContainsFunc([]string{"tunnel_watch", "guard", "postrouting", "steer"}, func(c string) bool { return strings.Contains(line, "chain "+c+" ") })) {
+			if strings.HasPrefix(line, "table ") || (strings.Contains(line, "chain ") && slices.ContainsFunc([]string{"tunnel_watch", "guard", "postrouting", "steer", "pmtu"}, func(c string) bool { return strings.Contains(line, "chain "+c+" ") })) {
 				hs = append(hs, strings.TrimSpace(line))
 			}
 		}
@@ -601,8 +601,8 @@ func TestNetnsIntegration(t *testing.T) {
 		} else if h != handle {
 			t.Fatalf("apply %d re-created the table or a base chain: %q -> %q", i, handle, h)
 		}
-		if strings.Count(h, "|") != 4 {
-			t.Fatalf("apply %d: want the table and 4 base chains, got %q", i, h)
+		if strings.Count(h, "|") != 5 {
+			t.Fatalf("apply %d: want the table and 5 base chains, got %q", i, h)
 		}
 		// the in-place result equals a fresh load of the same model
 		var fresh string
@@ -774,7 +774,8 @@ func (r *recorder) Do(ctx context.Context, op Op) error {
 // local rule is moved back behind them when something puts it in front, and
 // real packets from a "world" namespace are steered (remote block), handed to
 // conntrack (own block) or dropped (no block), with and without the egress IP
-// being local.
+// being local, and a packet too large for the tunnel is answered with
+// "fragmentation needed" from the egress IP.
 //
 //	go test -c -o /tmp/dataplane.test ./internal/dataplane
 //	sudo ip netns add berths && sudo BERTH_NETNS_TEST=1 ip netns exec berths /tmp/dataplane.test -test.run NetnsServiceMode -test.v
@@ -901,6 +902,16 @@ func TestNetnsServiceMode(t *testing.T) {
 		}
 		if d("unsteered_v4_web") != want {
 			t.Fatalf("local=%v: unsteered v4 +%d, want %d", local, d("unsteered_v4_web"), want)
+		}
+		// a return packet that does not fit into the tunnel: the peer gets
+		// "fragmentation needed" from the egress IP, not from a node address
+		// (10, 2: IP_MTU_DISCOVER, IP_PMTUDISC_DO, i.e. DF set)
+		sh("ip -n " + world + " route flush cache 2>/dev/null || true")
+		frag := strings.TrimSpace(sh(fmt.Sprintf("ip netns exec %s python3 -c 'import socket; r=socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP); r.settimeout(2);"+
+			" s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.IPPROTO_IP, 10, 2); s.bind((\"\", 9001));"+
+			" s.sendto(bytes(1472), (\"172.18.200.1\", 1100)); p, a = r.recvfrom(2048); print(a[0], p[20], p[21])'", world)))
+		if frag != "172.18.200.1 3 4" {
+			t.Fatalf("local=%v: want fragmentation needed (type 3 code 4) from 172.18.200.1, got %q", local, frag)
 		}
 	}
 	// something puts the local rule in front of ours again (here: our rules

@@ -1246,6 +1246,37 @@ func renderNFT(s State, remotes []RemoteNode, opt Options) (string, *nftTable, [
 	baseChain("steer", &nftBase{Type: "filter", Hook: nfInetPrerouting, Prio: nftPrioRaw, Policy: nfAccept},
 		"type filter hook prerouting priority raw; policy accept;", rules)
 
+	// A return packet that does not fit into the tunnel is answered by this
+	// node with "fragmentation needed". The kernel sends it from a node
+	// address (the packet was routed into the tunnel, so the egress IP does
+	// not count as its local destination, even where it is one), and networks
+	// that route or filter by source address do not deliver that to the
+	// peer, which then never learns the path MTU. Send it from the egress
+	// IP, where the peer's packet was addressed to. (IPv6: the kernel uses
+	// the egress IP where it is a local address.)
+	var pmtu []nftRule
+	var pmtuEIPs []netip.Addr
+	for _, st := range steers {
+		pmtuEIPs = append(pmtuEIPs, st.eip)
+	}
+	for _, sv := range svcs {
+		pmtuEIPs = append(pmtuEIPs, sv.eip)
+	}
+	slices.SortFunc(pmtuEIPs, netip.Addr.Compare)
+	for _, eip := range slices.Compact(pmtuEIPs) {
+		if !eip.Is4() {
+			continue
+		}
+		// the quoted packet's destination address is the egress IP
+		pmtu = append(pmtu, nftRule{Text: fmt.Sprintf("icmp type destination-unreachable icmp code frag-needed @th,192,32 0x%x ip saddr set %s", addrBytes(eip), eip),
+			Exprs: slices.Concat(xNfproto(4), []nftExpr{xMeta(nftMetaL4proto), xCmp(nftCmpEq, []byte{1}),
+				xPayload(nftPayloadTransport, 0, 2), xCmp(nftCmpEq, []byte{3, 4}),
+				xPayload(nftPayloadTransport, 24, 4), xCmp(nftCmpEq, addrBytes(eip))}, xSaddr4Set(eip))})
+	}
+	body.f(1, "# \"fragmentation needed\" for return traffic that does not fit into the tunnel: from the egress IP")
+	baseChain("pmtu", &nftBase{Type: "filter", Hook: nfInetLocalOut, Prio: nftPrioRaw, Policy: nfAccept},
+		"type filter hook output priority raw; policy accept;", pmtu)
+
 	var w nftWriter
 	w.f(0, "# managed by berth (node %s); updated in place, do not edit", s.NodeName)
 	w.f(0, "table %s %s {", NFTFamily, NFTTable)
